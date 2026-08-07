@@ -21,6 +21,8 @@ export interface CustomBackend {
   url: string;
   /** True when this resolved from the `ollama` alias (enables model auto-pick). */
   isOllama: boolean;
+  /** Bearer credential for an authenticated OpenAI-compatible gateway, from WIGOLO_LLM_CUSTOM_API_KEY. */
+  apiKey?: string;
 }
 
 function isHttpUrl(raw: string): boolean {
@@ -69,11 +71,12 @@ export function resolveCustomBackend(
   env: Record<string, string | undefined> = process.env,
 ): CustomBackend | null {
   const raw = env.WIGOLO_LLM_PROVIDER;
+  const apiKey = env.WIGOLO_LLM_CUSTOM_API_KEY;
 
   if (raw) {
-    if (isHttpUrl(raw)) return { url: raw, isOllama: false };
+    if (isHttpUrl(raw)) return { url: raw, isOllama: false, apiKey };
     if (raw === 'ollama') {
-      return { url: resolveOllamaBaseUrl(env), isOllama: true };
+      return { url: resolveOllamaBaseUrl(env), isOllama: true, apiKey };
     }
     // Env names a cloud provider id (or junk) — not a custom backend. Do NOT
     // fall through to config.json: an explicit env override is authoritative.
@@ -82,7 +85,7 @@ export function resolveCustomBackend(
 
   // No env override — honor persisted config.json `llmProvider: "ollama"`.
   if (persistedLlmProvider() === 'ollama') {
-    return { url: resolveOllamaBaseUrl(env), isOllama: true };
+    return { url: resolveOllamaBaseUrl(env), isOllama: true, apiKey };
   }
 
   return null;

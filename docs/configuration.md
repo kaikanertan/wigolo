@@ -104,6 +104,7 @@ Core tools never need an LLM. Configuring one adds answer synthesis (`format: "a
 | `WIGOLO_LLM_API_KEY` | unset | Generic key slot (used by `init --provider=...`; stored in the OS keychain, never passed as a flag). |
 | `WIGOLO_LLM_MODEL` | provider default | Override the model name. |
 | `WIGOLO_LLM_BASE_URL` | `http://localhost:11434` | Custom base URL for the `ollama` provider — point it at any OpenAI-compatible endpoint. |
+| `WIGOLO_LLM_CUSTOM_API_KEY` | unset | Bearer credential sent as `Authorization: Bearer <key>` to the `ollama`/custom-URL backend — set this to authenticate against a gateway like `new-api` or `litellm`. Not used by the four named cloud providers, never persisted to `config.json` or the keychain. Also set `WIGOLO_LLM_MODEL` when pointing at a gateway — otherwise the literal string `local` is sent as the model name. |
 | `WIGOLO_LLM_CACHE_TTL_DAYS` | `7` | Cache lifetime for LLM outputs. |
 | `WIGOLO_LLM_MAX_CALLS_PER_REQUEST` | `1` | Hard cap on LLM calls per tool request. |
 

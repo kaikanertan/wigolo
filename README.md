@@ -69,7 +69,7 @@ export WIGOLO_LLM_PROVIDER=gemini
 export GEMINI_API_KEY=<free-key>      # grab one at aistudio.google.com/apikey — the free tier is plenty
 ```
 
-Any provider works (`anthropic` · `openai` · `groq`), or stay fully local and keyless with `WIGOLO_LLM_PROVIDER=ollama` (or any OpenAI-compatible URL). Set it in your shell or your agent's MCP `env` block. Providers, models, and the keyless local-model ladder are in the [configuration guide](docs/configuration.md).
+Any provider works (`anthropic` · `openai` · `groq`), or stay fully local and keyless with `WIGOLO_LLM_PROVIDER=ollama` (or any OpenAI-compatible URL). Pointing at an authenticated gateway (`new-api`, `litellm`, ...) instead of a bare local server? Add `WIGOLO_LLM_CUSTOM_API_KEY` to send it as a bearer credential. Set these in your shell or your agent's MCP `env` block. Providers, models, and the keyless local-model ladder are in the [configuration guide](docs/configuration.md).
 
 ## What your agent gets back
 

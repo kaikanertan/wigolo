@@ -28,6 +28,19 @@ describe('resolveCustomBackend', () => {
     expect(result).toEqual({ url: DEFAULT_OLLAMA_BASE_URL, isOllama: true });
   });
 
+  it('includes apiKey for the ollama alias when WIGOLO_LLM_CUSTOM_API_KEY is set', () => {
+    const result = resolveCustomBackend({
+      WIGOLO_LLM_PROVIDER: 'ollama',
+      WIGOLO_LLM_CUSTOM_API_KEY: 'secret-key',
+    });
+    expect(result).toEqual({ url: DEFAULT_OLLAMA_BASE_URL, isOllama: true, apiKey: 'secret-key' });
+  });
+
+  it('omits apiKey for the ollama alias when WIGOLO_LLM_CUSTOM_API_KEY is unset', () => {
+    const result = resolveCustomBackend({ WIGOLO_LLM_PROVIDER: 'ollama' });
+    expect(result?.apiKey).toBeUndefined();
+  });
+
   it('respects WIGOLO_LLM_BASE_URL override for the ollama alias', () => {
     const result = resolveCustomBackend({
       WIGOLO_LLM_PROVIDER: 'ollama',
@@ -45,6 +58,19 @@ describe('resolveCustomBackend', () => {
       url: 'https://proxy.example/v1',
       isOllama: false,
     });
+  });
+
+  it('includes apiKey for a bare URL when WIGOLO_LLM_CUSTOM_API_KEY is set', () => {
+    const result = resolveCustomBackend({
+      WIGOLO_LLM_PROVIDER: 'https://proxy.example/v1',
+      WIGOLO_LLM_CUSTOM_API_KEY: 'secret-key',
+    });
+    expect(result).toEqual({ url: 'https://proxy.example/v1', isOllama: false, apiKey: 'secret-key' });
+  });
+
+  it('omits apiKey for a bare URL when WIGOLO_LLM_CUSTOM_API_KEY is unset', () => {
+    const result = resolveCustomBackend({ WIGOLO_LLM_PROVIDER: 'https://proxy.example/v1' });
+    expect(result?.apiKey).toBeUndefined();
   });
 
   it('returns null for a cloud provider id (handled by selectProvider)', () => {
@@ -121,6 +147,15 @@ describe('resolveCustomBackend', () => {
     it('returns null when config.json names a cloud provider', () => {
       writeConfig({ llmProvider: 'anthropic' });
       expect(resolveCustomBackend({})).toBeNull();
+    });
+
+    it('includes apiKey from env when alias comes from config.json', () => {
+      writeConfig({ llmProvider: 'ollama' });
+      expect(resolveCustomBackend({ WIGOLO_LLM_CUSTOM_API_KEY: 'secret-key' })).toEqual({
+        url: DEFAULT_OLLAMA_BASE_URL,
+        isOllama: true,
+        apiKey: 'secret-key',
+      });
     });
   });
 });

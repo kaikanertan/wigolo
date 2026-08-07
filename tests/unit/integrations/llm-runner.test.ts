@@ -127,6 +127,7 @@ describe('runLlmText — ollama alias', () => {
     delete process.env.WIGOLO_LLM_PROVIDER;
     delete process.env.WIGOLO_LLM_MODEL;
     delete process.env.WIGOLO_LLM_BASE_URL;
+    delete process.env.WIGOLO_LLM_CUSTOM_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.OPENAI_API_KEY;
     delete process.env.GOOGLE_API_KEY;
@@ -209,6 +210,80 @@ describe('runLlmText — ollama alias', () => {
     }) as unknown as typeof fetch;
 
     await expect(runLlmText({ prompt: 'hi', timeoutMs: 50 })).rejects.toThrow(/ECONNREFUSED/);
+  });
+
+  it('sends Authorization: Bearer header when WIGOLO_LLM_CUSTOM_API_KEY is set', async () => {
+    process.env.WIGOLO_LLM_PROVIDER = 'ollama';
+    process.env.WIGOLO_LLM_MODEL = 'llama3.1';
+    process.env.WIGOLO_LLM_CUSTOM_API_KEY = 'secret-key';
+    let capturedHeaders: Record<string, string> | undefined;
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await runLlmText({ prompt: 'hi' });
+    expect(capturedHeaders?.['Authorization']).toBe('Bearer secret-key');
+  });
+
+  it('omits Authorization header when WIGOLO_LLM_CUSTOM_API_KEY is unset', async () => {
+    process.env.WIGOLO_LLM_PROVIDER = 'ollama';
+    process.env.WIGOLO_LLM_MODEL = 'llama3.1';
+    let capturedHeaders: Record<string, string> | undefined;
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await runLlmText({ prompt: 'hi' });
+    expect(capturedHeaders?.['Authorization']).toBeUndefined();
+  });
+});
+
+describe('runLlmText — custom bare URL', () => {
+  const originalEnv = process.env;
+  const originalFetch = globalThis.fetch;
+  beforeEach(() => {
+    mockCalls.length = 0;
+    process.env = { ...originalEnv };
+    delete process.env.WIGOLO_LLM_PROVIDER;
+    delete process.env.WIGOLO_LLM_MODEL;
+    delete process.env.WIGOLO_LLM_CUSTOM_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.GROQ_API_KEY;
+  });
+  afterEach(() => {
+    process.env = originalEnv;
+    globalThis.fetch = originalFetch;
+  });
+
+  it('sends Authorization: Bearer header when WIGOLO_LLM_CUSTOM_API_KEY is set', async () => {
+    process.env.WIGOLO_LLM_PROVIDER = 'https://proxy.example/v1';
+    process.env.WIGOLO_LLM_MODEL = 'gateway-model';
+    process.env.WIGOLO_LLM_CUSTOM_API_KEY = 'secret-key';
+    let capturedHeaders: Record<string, string> | undefined;
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await runLlmText({ prompt: 'hi' });
+    expect(capturedHeaders?.['Authorization']).toBe('Bearer secret-key');
+  });
+
+  it('omits Authorization header when WIGOLO_LLM_CUSTOM_API_KEY is unset', async () => {
+    process.env.WIGOLO_LLM_PROVIDER = 'https://proxy.example/v1';
+    process.env.WIGOLO_LLM_MODEL = 'gateway-model';
+    let capturedHeaders: Record<string, string> | undefined;
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await runLlmText({ prompt: 'hi' });
+    expect(capturedHeaders?.['Authorization']).toBeUndefined();
   });
 });
 

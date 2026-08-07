@@ -148,7 +148,8 @@ export async function runLlmText(opts: RunLlmTextOpts): Promise<RunLlmTextResult
   const ksOpts = { dataDir: cfg.dataDir };
   const signal = buildSignal(opts);
 
-  // Custom URL backend (Ollama, vLLM, LM Studio) — no key needed. An explicit
+  // Custom URL backend (Ollama, vLLM, LM Studio) — no key needed by default,
+  // though WIGOLO_LLM_CUSTOM_API_KEY authenticates it to a gateway. An explicit
   // per-call `backend` override wins over the process.env resolution: it routes
   // to the given url+model without reading env, so a concurrent caller can never
   // corrupt a shared WIGOLO_LLM_PROVIDER.
@@ -173,9 +174,11 @@ export async function runLlmText(opts: RunLlmTextOpts): Promise<RunLlmTextResult
     log.debug('runLlmText custom', { url: endpoint, model });
     return withRetry(`custom:${model}`, async () => {
       const start = Date.now();
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (custom.apiKey) headers['Authorization'] = `Bearer ${custom.apiKey}`;
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({
           model,
           messages: [{ role: 'user', content: opts.prompt }],

@@ -34,6 +34,16 @@ services:
     environment:
       # Keyless + local by default. Add an LLM provider + key here to enable
       # answer synthesis, e.g. WIGOLO_LLM_PROVIDER / GEMINI_API_KEY.
+      #
+      # To point at an authenticated OpenAI-compatible gateway (new-api,
+      # litellm, ...) instead: set WIGOLO_LLM_PROVIDER to `ollama` or the
+      # gateway's bare URL, plus WIGOLO_LLM_BASE_URL, WIGOLO_LLM_CUSTOM_API_KEY,
+      # and WIGOLO_LLM_MODEL (unset defaults to the literal "local", which most
+      # gateways will reject as an unknown model).
+      # WIGOLO_LLM_PROVIDER: "ollama"
+      # WIGOLO_LLM_BASE_URL: "https://gateway.example/v1"
+      # WIGOLO_LLM_CUSTOM_API_KEY: "change-me"
+      # WIGOLO_LLM_MODEL: "gpt-4o-mini"
       WIGOLO_DATA_DIR: /data
       # REQUIRED for this 0.0.0.0 bind — set a long random secret. Bearer this
       # token on every /v1, /openapi.json, shim, and MCP request.
