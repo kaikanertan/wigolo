@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { initDatabase, closeDatabase } from '../../../src/cache/db.js';
 import { resetConfig } from '../../../src/config.js';
+import { _resetShutdownForTest, beginShutdown } from '../../../src/util/shutdown.js';
 
 vi.mock('../../../src/integrations/cloud/llm/anthropic.js', () => ({
   callAnthropic: vi.fn(),
@@ -35,6 +36,9 @@ describe('extractWithLLM', () => {
     delete process.env.GOOGLE_API_KEY;
     delete process.env.GROQ_API_KEY;
     delete process.env.WIGOLO_LLM_PROVIDER;
+    delete process.env.WIGOLO_LLM_MODEL;
+    delete process.env.WIGOLO_LLM_MODEL_OPENAI;
+    delete process.env.WIGOLO_LLM_MODEL_ANTHROPIC;
     resetConfig();
     initDatabase(':memory:');
     vi.mocked(callAnthropic).mockReset();
@@ -197,6 +201,29 @@ describe('extractWithLLM', () => {
     expect(callOpenAI).toHaveBeenCalledTimes(1);
   });
 
+  it('passes the configured model to the provider adapter (not the adapter default)', async () => {
+    // WHY: with WIGOLO_LLM_PROVIDER=openai + OPENAI_BASE_URL pointing at a
+    // compatible server, extraction always sent gpt-4o-mini because the
+    // configured model never reached the adapter.
+    process.env.OPENAI_API_KEY = 'b';
+    process.env.WIGOLO_LLM_PROVIDER = 'openai';
+    process.env.WIGOLO_LLM_MODEL = 'qwen2.5-7b-instruct';
+    vi.mocked(callOpenAI).mockResolvedValue({
+      values: { price: '$5' },
+      provider: 'openai',
+      model: 'qwen2.5-7b-instruct',
+      cached: false,
+      latencyMs: 1,
+    });
+    await extractWithLLM({
+      html: '<p/>',
+      jsonSchema: schema,
+      partial: {},
+      missing: ['price'],
+    });
+    expect(vi.mocked(callOpenAI).mock.calls[0][0].modelOverride).toBe('qwen2.5-7b-instruct');
+  });
+
   it('truncates HTML body in prompt to ≤ 50KB', async () => {
     process.env.ANTHROPIC_API_KEY = 'k';
     vi.mocked(callAnthropic).mockResolvedValue({
@@ -215,5 +242,31 @@ describe('extractWithLLM', () => {
     });
     const promptArg = vi.mocked(callAnthropic).mock.calls[0][0].prompt;
     expect(promptArg.length).toBeLessThanOrEqual(60_000);
+  });
+  // A cloud model request in flight holds the server's stop open. The stop must
+  // end it, and the extract must report the stop, not a model failure with a
+  // partial result that looks like the model found nothing.
+  it('a server stop aborts the provider request and the call reports the stop', async () => {
+    process.env.ANTHROPIC_API_KEY = 'k';
+    _resetShutdownForTest();
+    try {
+      vi.mocked(callAnthropic).mockImplementation((opts) => new Promise((_, reject) => {
+        opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason), { once: true });
+      }));
+      const caller = new AbortController();
+      const pending = extractWithLLM({
+        html: '<p>x</p>',
+        jsonSchema: schema,
+        partial: {},
+        missing: ['price'],
+        signal: caller.signal,
+      });
+      await vi.waitFor(() => expect(callAnthropic).toHaveBeenCalledTimes(1));
+      beginShutdown();
+      await expect(pending).rejects.toThrow('server is shutting down');
+      expect(caller.signal.aborted).toBe(false);
+    } finally {
+      _resetShutdownForTest();
+    }
   });
 });

@@ -17,6 +17,8 @@ pip install 'wigolo-crewai[crewai]'
 This pulls in the `wigolo` SDK. `crewai` is an optional extra so the core
 helpers can be imported without it.
 
+This package needs the `wigolo` SDK 0.4.0 or later.
+
 ## Quickstart
 
 ```python

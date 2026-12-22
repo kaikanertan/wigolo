@@ -21,6 +21,11 @@ export interface Config {
   fetchTimeoutMs: number;
   fetchMaxRetries: number;
   maxRedirects: number;
+  /** Largest response body (bytes) the HTTP and TLS fetch tiers will buffer
+   * before failing with `response_too_large`. 0 or less disables the cap.
+   * Browser-tier, Reddit API, escape-hatch and redirect-drain reads are not
+   * covered. */
+  maxResponseBytes: number;
   fetchAllowPrivate: boolean;
   playwrightLoadTimeoutMs: number;
   playwrightNavTimeoutMs: number;
@@ -54,14 +59,6 @@ export interface Config {
    * hydration fetch doesn't pay the browser cold-start inline. Latency-only —
    * no change to results. Defaults on; set false to disable. */
   searchPrewarmBrowser: boolean;
-  /** Hold mojeek out of the primary search dispatch wave (probe-only). mojeek
-   * reputation-blocks (403) most callers, contributing 0 results while burning
-   * retry latency and tripping its breaker — a per-call tax that cascades the
-   * pool toward bing-only under burst. Probe-only keeps it available to the
-   * degraded-recovery wave (when the pool collapses and needs every signal)
-   * without paying its cost on the happy path. Defaults on; set false
-   * (WIGOLO_MOJEEK_PROBE_ONLY=false) to restore it to the primary wave. */
-  searchMojeekProbeOnly: boolean;
   validateTimeoutMs: number;
   maxBrowsers: number;
   browserIdleTimeoutMs: number;
@@ -114,6 +111,9 @@ export interface Config {
   validateLinks: boolean;
   respectRobotsTxt: boolean;
   braveApiKey: string | null;
+  /** Your own Marginalia API key, sent instead of the shared rate-limited
+   * `public` key when the opt-in marginalia engine is selected. */
+  marginaliaApiKey: string | null;
   /** GitHub API personal access token. When set, the github-code adapter
    * passes it as a Bearer token so search calls run authenticated. Lifts
    * the 10 req/min unauthed cap to 30 req/min, eliminates the most common
@@ -122,8 +122,10 @@ export interface Config {
   githubToken: string | null;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   logFormat: 'json' | 'text';
-  reranker: 'onnx' | 'none' | 'custom';
+  reranker: 'onnx' | 'remote' | 'none' | 'custom';
   rerankerModel: string;
+  rerankApiBase: string | null;
+  rerankApiKey: string | null;
   rerankerMaxLength: number;
   rerankerReadyTimeoutMs: number;
   rerankerRequestTimeoutMs: number;
@@ -144,11 +146,26 @@ export interface Config {
   embeddingIdleTimeoutMs: number;
   embeddingMaxTextLength: number;
   /**
+   * Base URL for an OpenAI-compatible embeddings endpoint. When set, the embed
+   * factory sends `POST <base>/embeddings` and skips the on-device model.
+   * `null` keeps the bundled fastembed model.
+   */
+  embeddingApiBase: string | null;
+  /** Optional Bearer token for `embeddingApiBase`. Keychain or env only. */
+  embeddingApiKey: string | null;
+  /** Timeout for one remote embedding request, in milliseconds. */
+  embeddingRequestTimeoutMs: number;
+  /**
    * Search backend selector. Resolves `WIGOLO_SEARCH` env > persisted
    * `searchBackend` in config.json > built-in default (null = 'core').
    * `null` means "unset"; the search-provider factory treats it as 'core'.
    */
   searchBackend: string | null;
+  /**
+   * Tools the MCP server lists. Resolves `WIGOLO_TOOLS` env > persisted
+   * `mcpTools` > null (search, fetch, crawl, extract). See `resolveMcpTools`.
+   */
+  mcpTools: string | null;
   llmProvider: string | null;
   /**
    * Base URL for a custom OpenAI-compatible LLM backend. Only consulted when
@@ -222,18 +239,6 @@ export interface Config {
    * Applies to the stealth path only.
    */
   browserHeadful: boolean;
-  /**
-   * Force the WINDOWLESS path on the raw-CDP rung even when a display exists.
-   *
-   * That rung prefers a real headful browser (minimized) because headless is
-   * itself an automation tell; on a desktop that still starts a browser process
-   * owning a real — if never visible — window. Setting this launches headless
-   * instead and presents a coherent headless identity (user agent + client hints
-   * + device pixel ratio matching the SAME binary running headful), so no window
-   * is ever created. Off by default: headful remains the stronger posture, and
-   * this trades a little of that for a guarantee of no window.
-   */
-  browserWindowless: boolean;
   /**
    * Driver selection for the DEDICATED browser-tier stealth launch:
    *   - 'playwright' : always use the standard browser driver; never load the
@@ -405,6 +410,25 @@ function envInt(
   const persisted = settings[sk];
   if (typeof persisted === 'number' && !isNaN(persisted)) return persisted;
   return fallback;
+}
+
+/**
+ * Parse a positive-integer env var or setting. A bad value falls back to the
+ * documented default, matching `envInt`, so a typo cannot stop the CLI from
+ * loading. The caller never sees a non-positive value.
+ */
+function envPositiveInt(
+  key: string,
+  fallback: number,
+  settings: Record<string, unknown>,
+  settingsKey?: string,
+): number {
+  const envVal = process.env[key];
+  const raw: unknown = envVal !== undefined ? envVal : settings[settingsKey ?? key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+
+  const parsed = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw).trim()) ? Number(String(raw).trim()) : NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function envFloat(
@@ -611,12 +635,14 @@ export function getConfig(): Config {
   const dataDir = dataDirRaw ?? join(homedir(), '.wigolo');
 
   cachedConfig = {
-    searxngUrl: envStr('SEARXNG_URL', null, settings, 'searxngUrl'),
+    // WIGOLO_SEARXNG_URL is the documented name; SEARXNG_URL stays as a legacy alias.
+    searxngUrl: process.env.WIGOLO_SEARXNG_URL ?? envStr('SEARXNG_URL', null, settings, 'searxngUrl'),
     searxngMode: (envStr('SEARXNG_MODE', 'native', settings, 'searxngMode') as 'native' | 'docker'),
     searxngPort: envInt('SEARXNG_PORT', 8888, settings, 'searxngPort'),
     fetchTimeoutMs: envInt('FETCH_TIMEOUT_MS', 10000, settings, 'fetchTimeoutMs'),
     fetchMaxRetries: envInt('FETCH_MAX_RETRIES', 2, settings, 'fetchMaxRetries'),
     maxRedirects: envInt('MAX_REDIRECTS', 5, settings, 'maxRedirects'),
+    maxResponseBytes: envInt('WIGOLO_MAX_RESPONSE_BYTES', 20 * 1024 * 1024, settings, 'maxResponseBytes'),
     fetchAllowPrivate: envBool('WIGOLO_FETCH_ALLOW_PRIVATE', false, settings, 'fetchAllowPrivate'),
     playwrightLoadTimeoutMs: envInt('PLAYWRIGHT_LOAD_TIMEOUT_MS', 15000, settings, 'playwrightLoadTimeoutMs'),
     playwrightNavTimeoutMs: envInt('PLAYWRIGHT_NAV_TIMEOUT_MS', 30000, settings, 'playwrightNavTimeoutMs'),
@@ -631,7 +657,6 @@ export function getConfig(): Config {
     searchNarrowSetBudgetMs: envInt('SEARCH_NARROW_SET_BUDGET_MS', 8000, settings, 'searchNarrowSetBudgetMs'),
     searchNarrowRenderMaxCandidates: envInt('SEARCH_NARROW_RENDER_MAX_CANDIDATES', 3, settings, 'searchNarrowRenderMaxCandidates'),
     searchPrewarmBrowser: envBool('SEARCH_PREWARM_BROWSER', true, settings, 'searchPrewarmBrowser'),
-    searchMojeekProbeOnly: envBool('WIGOLO_MOJEEK_PROBE_ONLY', true, settings, 'searchMojeekProbeOnly'),
     validateTimeoutMs: envInt('VALIDATE_TIMEOUT_MS', 5000, settings, 'validateTimeoutMs'),
     maxBrowsers: envInt('MAX_BROWSERS', 3, settings, 'maxBrowsers'),
     browserIdleTimeoutMs: envInt('BROWSER_IDLE_TIMEOUT', 60000, settings, 'browserIdleTimeoutMs'),
@@ -666,6 +691,7 @@ export function getConfig(): Config {
     validateLinks: envBool('VALIDATE_LINKS', true, settings, 'validateLinks'),
     respectRobotsTxt: envBool('RESPECT_ROBOTS_TXT', true, settings, 'respectRobotsTxt'),
     braveApiKey: envStr('BRAVE_API_KEY', null, settings, 'braveApiKey'),
+    marginaliaApiKey: envStr('WIGOLO_MARGINALIA_API_KEY', null, settings, 'marginaliaApiKey'),
     githubToken: envStr('WIGOLO_GITHUB_TOKEN', null, settings, 'githubToken'),
     logLevel: (envStr('LOG_LEVEL', 'info', settings, 'logLevel') as Config['logLevel']),
     logFormat: (envStr('LOG_FORMAT', 'json', settings, 'logFormat') as Config['logFormat']),
@@ -681,6 +707,8 @@ export function getConfig(): Config {
       return raw as Config['reranker'];
     })(),
     rerankerModel: envStr('WIGOLO_RERANKER_MODEL', 'bge-reranker-v2-m3', settings, 'rerankerModel') ?? 'bge-reranker-v2-m3',
+    rerankApiBase: envStr('WIGOLO_RERANK_API_BASE', null, settings, 'rerankApiBase'),
+    rerankApiKey: resolveKeychainSecret('WIGOLO_RERANK_API_KEY', 'rerankApiKey'),
     rerankerMaxLength: envInt('WIGOLO_RERANKER_MAX_LENGTH', 512, settings, 'rerankerMaxLength'),
     rerankerReadyTimeoutMs: envInt('WIGOLO_RERANKER_READY_TIMEOUT_MS', 60_000, settings, 'rerankerReadyTimeoutMs'),
     rerankerRequestTimeoutMs: envInt('WIGOLO_RERANKER_REQUEST_TIMEOUT_MS', 30_000, settings, 'rerankerRequestTimeoutMs'),
@@ -720,7 +748,11 @@ export function getConfig(): Config {
     embeddingModel: envStr('WIGOLO_EMBEDDING_MODEL', 'BAAI/bge-small-en-v1.5', settings, 'embeddingModel') ?? 'BAAI/bge-small-en-v1.5',
     embeddingIdleTimeoutMs: envInt('WIGOLO_EMBEDDING_IDLE_TIMEOUT', 1800000, settings, 'embeddingIdleTimeoutMs'),
     embeddingMaxTextLength: envInt('WIGOLO_EMBEDDING_MAX_TEXT_LENGTH', 8000, settings, 'embeddingMaxTextLength'),
+    embeddingApiBase: envStr('WIGOLO_EMBEDDING_API_BASE', null, settings, 'embeddingApiBase'),
+    embeddingApiKey: resolveKeychainSecret('WIGOLO_EMBEDDING_API_KEY', 'embeddingApiKey'),
+    embeddingRequestTimeoutMs: envPositiveInt('WIGOLO_EMBEDDING_REQUEST_TIMEOUT_MS', 30_000, settings, 'embeddingRequestTimeoutMs'),
     searchBackend: envStr('WIGOLO_SEARCH', null, settings, 'searchBackend'),
+    mcpTools: envStr('WIGOLO_TOOLS', null, settings, 'mcpTools'),
     llmProvider: envStr('WIGOLO_LLM_PROVIDER', null, settings, 'llmProvider'),
     llmBaseUrl: envStr('WIGOLO_LLM_BASE_URL', null, settings, 'llmBaseUrl'),
     llmCacheTtlDays: envInt('WIGOLO_LLM_CACHE_TTL_DAYS', 7, settings, 'llmCacheTtlDays'),
@@ -749,7 +781,6 @@ export function getConfig(): Config {
       return raw === 'chrome' || raw === 'auto' ? (raw as 'chrome' | 'auto') : 'chromium';
     })(),
     browserHeadful: envBool('WIGOLO_BROWSER_HEADFUL', false, settings, 'browserHeadful'),
-    browserWindowless: envBool('WIGOLO_BROWSER_WINDOWLESS', false, settings, 'browserWindowless'),
     stealthDriver: (() => {
       const raw = (envStr('WIGOLO_STEALTH_DRIVER', 'playwright', settings, 'stealthDriver') ?? 'playwright').toLowerCase();
       return raw === 'patchright' || raw === 'auto'

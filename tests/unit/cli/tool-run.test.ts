@@ -4,8 +4,10 @@ import type { SearchOutput, FetchOutput, StageResult } from '../../../src/types.
 
 // The runner must NEVER touch the searxng bootstrap. Mock the bootstrap module
 // with throwing spies so any accidental call fails the test loudly.
-const resolveSearchBackend = vi.fn(() => { throw new Error('resolveSearchBackend must not be called'); });
-const getBootstrapState = vi.fn(() => { throw new Error('getBootstrapState must not be called'); });
+const { resolveSearchBackend, getBootstrapState } = vi.hoisted(() => ({
+  resolveSearchBackend: vi.fn(() => { throw new Error('resolveSearchBackend must not be called'); }),
+  getBootstrapState: vi.fn(() => { throw new Error('getBootstrapState must not be called'); }),
+}));
 vi.mock('../../../src/searxng/bootstrap.js', () => ({
   resolveSearchBackend,
   getBootstrapState,
@@ -42,6 +44,8 @@ import { handleSearch } from '../../../src/tools/search.js';
 import { handleFetch } from '../../../src/tools/fetch.js';
 import { handleResearch } from '../../../src/tools/research.js';
 import { runTool } from '../../../src/cli/tool-run.js';
+import { resetConfig } from '../../../src/config.js';
+import { SearxngClient } from '../../../src/search/searxng.js';
 
 function captureStdout(): { restore: () => void; text: () => string } {
   const chunks: string[] = [];
@@ -99,6 +103,25 @@ describe('runTool', () => {
     const enginesArg = vi.mocked(handleResearch).mock.calls[0][1];
     expect(Array.isArray(enginesArg)).toBe(true);
     expect(enginesArg.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('WHY: runs a tool that is off on the MCP server — the MCP tool setting never limits the CLI', async () => {
+    process.env.WIGOLO_TOOLS = 'default';
+    resetConfig();
+    vi.mocked(handleResearch).mockResolvedValue({
+      report: 'r', sources: [], sub_queries: [], citations: [],
+    } as unknown as Awaited<ReturnType<typeof handleResearch>>);
+    const cap = captureStdout();
+    let code: number;
+    try {
+      code = await runTool('research', ['what is rag', '--json']);
+    } finally {
+      cap.restore();
+      delete process.env.WIGOLO_TOOLS;
+      resetConfig();
+    }
+    expect(code).toBe(0);
+    expect(handleResearch).toHaveBeenCalledOnce();
   });
 
   it('search --json: exit 0 and full stdout parses as the MCP-shape data', async () => {
@@ -207,5 +230,111 @@ describe('runTool', () => {
       cap.restore();
     }
     expect(code).toBe(1);
+  });
+
+  describe('search status → exit code (#735)', () => {
+    const withStatus = (status: SearchOutput['status'], reason?: SearchOutput['reason']): StageResult<SearchOutput> => ({
+      ok: true,
+      data: {
+        results: status === 'ok' || status === 'partial' ? (okSearch.ok ? okSearch.data.results : []) : [],
+        query: 'q', engines_used: [], total_time_ms: 1, status, ...(reason ? { reason } : {}),
+      },
+    });
+
+    async function run(args: string[]): Promise<{ code: number; text: string }> {
+      const cap = captureStdout();
+      try {
+        const code = await runTool('search', args);
+        return { code, text: cap.text() };
+      } finally {
+        cap.restore();
+      }
+    }
+
+    it('WHY: a failed search exits 1 so scripts stop, and --json still prints the body with the reason', async () => {
+      vi.mocked(handleSearch).mockResolvedValue(withStatus('failed', 'all_engines_failed'));
+      const { code, text } = await run(['q', '--json']);
+      expect(code).toBe(1);
+      const parsed = JSON.parse(text);
+      expect(parsed.status).toBe('failed');
+      expect(parsed.reason).toBe('all_engines_failed');
+    });
+
+    it('a failed search exits 1 without --json too', async () => {
+      vi.mocked(handleSearch).mockResolvedValue(withStatus('failed', 'off_query'));
+      expect((await run(['q'])).code).toBe(1);
+    });
+
+    it.each([
+      ['ok', undefined],
+      ['partial', 'some_engines_failed'],
+      ['empty', 'no_results'],
+    ] as const)('%s stays a success: exit 0', async (status, reason) => {
+      vi.mocked(handleSearch).mockResolvedValue(withStatus(status, reason));
+      const { code, text } = await run(['q', '--json']);
+      expect(code).toBe(0);
+      expect(JSON.parse(text).status).toBe(status);
+    });
+  });
+
+  describe('configured search engine instance (#685)', () => {
+    const saved = { url: process.env.WIGOLO_SEARXNG_URL, legacy: process.env.SEARXNG_URL, backend: process.env.WIGOLO_SEARCH };
+    afterEach(() => {
+      for (const [k, v] of [['WIGOLO_SEARXNG_URL', saved.url], ['SEARXNG_URL', saved.legacy], ['WIGOLO_SEARCH', saved.backend]] as const) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+      resetConfig();
+    });
+
+    async function searchEngines(): Promise<Parameters<typeof handleSearch>[1]> {
+      vi.mocked(handleSearch).mockResolvedValue(okSearch);
+      resetConfig();
+      const cap = captureStdout();
+      try {
+        await runTool('search', ['fresh q', '--json']);
+      } finally {
+        cap.restore();
+      }
+      return vi.mocked(handleSearch).mock.calls[0][1];
+    }
+
+    // #685: `wigolo search` with WIGOLO_SEARCH=searxng logged the provider as
+    // selected but only ever queried DuckDuckGo + Bing, so the instance the user
+    // pointed at never received a request.
+    it.each(['searxng', 'hybrid'])('WHY: WIGOLO_SEARCH=%s with a URL queries that instance', async (backend) => {
+      process.env.WIGOLO_SEARCH = backend;
+      process.env.WIGOLO_SEARXNG_URL = 'http://127.0.0.1:8888';
+      const engines = await searchEngines();
+      expect(engines[0]).toBeInstanceOf(SearxngClient);
+      expect(engines.map((e) => e.name)).toEqual(['searxng', 'duckduckgo', 'bing']);
+      expect(resolveSearchBackend).not.toHaveBeenCalled();
+      expect(getBootstrapState).not.toHaveBeenCalled();
+    });
+
+    it('honours the legacy SEARXNG_URL variable too', async () => {
+      delete process.env.WIGOLO_SEARXNG_URL;
+      process.env.SEARXNG_URL = 'http://127.0.0.1:8888';
+      process.env.WIGOLO_SEARCH = 'searxng';
+      const engines = await searchEngines();
+      expect(engines[0]).toBeInstanceOf(SearxngClient);
+    });
+
+    it('the default core backend with no URL adds no instance', async () => {
+      delete process.env.WIGOLO_SEARXNG_URL;
+      delete process.env.SEARXNG_URL;
+      delete process.env.WIGOLO_SEARCH;
+      const engines = await searchEngines();
+      expect(engines.some((e) => e instanceof SearxngClient)).toBe(false);
+    });
+
+    it('WHY: searxng selected with no URL warns instead of silently serving other engines', async () => {
+      delete process.env.WIGOLO_SEARXNG_URL;
+      delete process.env.SEARXNG_URL;
+      process.env.WIGOLO_SEARCH = 'searxng';
+      await searchEngines();
+      const status = vi.mocked(handleSearch).mock.calls[0][3];
+      expect(status?.isActive).toBe(false);
+      expect(status?.consumeWarning?.() ?? '').toMatch(/WIGOLO_SEARXNG_URL/);
+    });
   });
 });

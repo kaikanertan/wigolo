@@ -14,6 +14,7 @@ import { probeSitemap } from './sitemap-first.js';
 import { isIndexingEnabled, enqueueIndexCrawl } from './index-to-vec.js';
 import { getConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { isShuttingDown } from '../util/shutdown.js';
 
 const log = createLogger('crawl');
 
@@ -98,6 +99,17 @@ export class Crawler {
     // into the link graph so /foo, /foo#a, /foo#b collapse to ONE edge.
     const seenEdges = new Set<string>();
     const indexing = isIndexingEnabled();
+    // visited is keyed on requested URLs; a redirect can land two of them on
+    // the same page, so also track each emitted final URL and the shallowest
+    // depth it was reached at. A page is emitted once, but a later, shallower
+    // visit (possible under DFS) still expands its links.
+    const emittedDepth = new Map<string, number>();
+
+    // seedOrigin comes from the pre-redirect input URL. Re-anchored to the
+    // seed's final origin below once it has been fetched, so a seed that
+    // redirects (apex -> www, http -> https) doesn't reject every link on the
+    // page it actually landed on.
+    let scopeOrigin = seedOrigin;
 
     // Queue: [url, depth]
     const queue: Array<[string, number]> = [[input.url, 0]];
@@ -107,6 +119,10 @@ export class Crawler {
       const next = strategy === 'dfs' ? queue.pop()! : queue.shift()!;
       const [url, depth] = next;
 
+      // Already reached as another URL's redirect target, at this depth or shallower.
+      const reachedAt = emittedDepth.get(canonicalForCrawl(url));
+      if (reachedAt !== undefined && reachedAt <= depth) continue;
+
       // Check robots.txt
       if (robotsParser && !robotsParser.isAllowed(new URL(url).pathname)) {
         log.debug('Blocked by robots.txt', { url });
@@ -115,6 +131,11 @@ export class Crawler {
 
       // Rate limit
       const release = await this.rateLimiter.acquire(url);
+      // A server shutdown ends the crawl with the pages fetched so far.
+      if (isShuttingDown()) {
+        release();
+        break;
+      }
 
       let fetchResult: FetchOutput;
       try {
@@ -138,6 +159,20 @@ export class Crawler {
         continue;
       }
 
+      // depth 0 is only ever the seed: scope the crawl to where it landed.
+      if (depth === 0) {
+        try {
+          scopeOrigin = new URL(fetchResult.url).origin;
+        } catch {
+          // unparseable final URL — keep the origin we started with
+        }
+      }
+
+      const finalCanonical = canonicalForCrawl(fetchResult.url);
+      const emittedAt = emittedDepth.get(finalCanonical);
+      if (emittedAt !== undefined && emittedAt <= depth) continue;
+      emittedDepth.set(finalCanonical, depth);
+
       const item: CrawlResultItem = {
         url: canonicalForOutput(fetchResult.url),
         title: fetchResult.title,
@@ -152,13 +187,15 @@ export class Crawler {
         ...(fetchResult.challenge_class !== undefined ? { challenge_class: fetchResult.challenge_class } : {}),
         ...(fetchResult.solve_method !== undefined ? { solve_method: fetchResult.solve_method } : {}),
       };
-      pages.push(item);
-
-      if (indexing) await enqueueIndexCrawl(item);
+      // A shallower revisit only re-expands links; the page is already out.
+      if (emittedAt === undefined) {
+        pages.push(item);
+        if (indexing) await enqueueIndexCrawl(item);
+      }
 
       // Discover links for traversal
       if (depth < maxDepth) {
-        const newLinks = this.filterLinks(fetchResult.links, seedOrigin, visited, input.include_patterns, input.exclude_patterns, robotsParser);
+        const newLinks = this.filterLinks(fetchResult.links, scopeOrigin, visited, input.include_patterns, input.exclude_patterns, robotsParser);
 
         // filterLinks() runs against the visited snapshot before this loop,
         // so two outbound links with the same canonical (e.g. /page#a and
@@ -264,20 +301,35 @@ export class Crawler {
     );
 
     const totalFound = filtered.length;
-    const toFetch = filtered.slice(0, maxPages);
     const pages: CrawlResultItem[] = [];
     const allLinks: LinkEdge[] = [];
     // see crawlTraversal — same dedup key used here so the sitemap path
     // emits one edge per (from, canonical-to) pair.
     const seenEdges = new Set<string>();
     const indexing = isIndexingEnabled();
+    // see crawlTraversal — two listed URLs can redirect to the same page.
+    const emitted = new Set<string>();
+    // Each listed URL uses one of max_pages slots (a failed or robots-blocked
+    // one too), except a redirect duplicate of a page already emitted. Fetches
+    // are capped at twice max_pages, so a sitemap whose URLs all redirect to
+    // one page cannot fetch every listed URL.
+    let slots = maxPages;
+    const maxFetches = maxPages * 2;
+    let fetches = 0;
 
-    for (const url of toFetch) {
-      if (pages.length >= maxPages) break;
+    for (const url of filtered) {
+      if (slots <= 0 || pages.length >= maxPages || fetches >= maxFetches) break;
+      if (emitted.has(canonicalForCrawl(url))) continue;
+      slots--;
 
       if (robotsParser && !robotsParser.isAllowed(new URL(url).pathname)) continue;
+      fetches++;
 
       const release = await this.rateLimiter.acquire(url);
+      if (isShuttingDown()) {
+        release();
+        break;
+      }
 
       try {
         const result = await this.fetchFn(url);
@@ -287,7 +339,11 @@ export class Crawler {
           this.rateLimiter.recordResponse(new URL(url).hostname, result.http_status);
         }
 
-        if (!result.error) {
+        const finalCanonical = canonicalForCrawl(result.url);
+        if (!result.error && emitted.has(finalCanonical)) {
+          slots++;
+        } else if (!result.error) {
+          emitted.add(finalCanonical);
           const item: CrawlResultItem = {
             url: canonicalForOutput(result.url),
             title: result.title,

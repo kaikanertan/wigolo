@@ -111,6 +111,29 @@ describe('firecrawl-compat — scrape', () => {
     expect(body.data.metadata.statusCode).toBe(200);
   });
 
+  it('forwards the router advisory as metadata.warning', async () => {
+    // A degraded capture (browser still installing) must not read as clean
+    // content through the compat surface either.
+    mockHandleFetch.mockResolvedValue({
+      ok: true,
+      data: {
+        url: 'https://example.com/',
+        title: 'Example',
+        markdown: 'shell body',
+        metadata: {},
+        links: [],
+        images: [],
+        cached: false,
+        warning: 'browser engine installing in background (~1-2 min); retry shortly',
+      },
+    });
+    const { handleCompatRequest } = await importShim();
+    const { ctx, captured } = makeCtx('/v1/scrape');
+    await handleCompatRequest(fakeReq('POST', { url: 'https://example.com/' }), FAKE_RES, ctx);
+    const body = captured[0].body as { data: { metadata: Record<string, unknown> } };
+    expect(body.data.metadata.warning).toBe('browser engine installing in background (~1-2 min); retry shortly');
+  });
+
   it('does NOT leak wigolo-unique fields into the scrape response', async () => {
     mockHandleFetch.mockResolvedValue({
       ok: true,
@@ -224,6 +247,30 @@ describe('firecrawl-compat — search', () => {
     await handleCompatRequest(fakeReq('POST', { query: 'q' }), FAKE_RES, ctx);
     expect(captured[0].status).toBe(500);
     expect((captured[0].body as { success: boolean }).success).toBe(false);
+  });
+});
+
+describe('firecrawl-compat — search status', () => {
+  // A failed search must not reach a compat client as {success:true, web:[]}.
+  const base = { query: 'q', engines_used: [], total_time_ms: 1 };
+
+  it('status failed → 502 {success:false} with the reason sentence', async () => {
+    mockHandleSearch.mockResolvedValue({ ok: true, data: { ...base, results: [], status: 'failed', reason: 'all_engines_failed' } });
+    const { handleCompatRequest } = await importShim();
+    const { ctx, captured } = makeCtx('/v1/search');
+    await handleCompatRequest(fakeReq('POST', { query: 'q' }), FAKE_RES, ctx);
+    expect(captured[0].status).toBe(502);
+    expect(captured[0].body).toEqual({ success: false, error: 'Every search engine failed' });
+  });
+
+  it.each(['partial', 'empty'] as const)('status %s stays 200 even with a synthesis data.error', async (status) => {
+    const results = status === 'partial' ? [{ url: 'https://a.com', title: 'A', snippet: 's' }] : [];
+    mockHandleSearch.mockResolvedValue({ ok: true, data: { ...base, results, status, reason: 'x', error: 'no_content' } });
+    const { handleCompatRequest } = await importShim();
+    const { ctx, captured } = makeCtx('/v1/search');
+    await handleCompatRequest(fakeReq('POST', { query: 'q' }), FAKE_RES, ctx);
+    expect(captured[0].status).toBe(200);
+    expect((captured[0].body as { data: { web: unknown[] } }).data.web).toHaveLength(results.length);
   });
 });
 

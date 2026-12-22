@@ -61,6 +61,12 @@ const ENGINE_QUALITY: Record<string, EngineQualityTier> = {
   'github-code': 'medium',
   arxiv: 'medium',
   'semantic-scholar': 'medium',
+  // OpenAlex and OpenReview return real abstracts, matching the arxiv/S2 tier.
+  // DBLP is bibliographic metadata only (author + venue + year, no abstract),
+  // so it sits with the other metadata-only lookups below.
+  openalex: 'medium',
+  openreview: 'medium',
+  dblp: 'low',
   lobsters: 'low',
   devdocs: 'low',
   // RSS feed engine (news vertical, conditional on config). Curated by the
@@ -73,6 +79,8 @@ const ENGINE_QUALITY: Record<string, EngineQualityTier> = {
   // lobsters/devdocs.
   mojeek: 'low',
   marginalia: 'low',
+  // mwmbl: own open index, short extracts; opt-in and `secondary` like the two above.
+  mwmbl: 'low',
   // Image engines: image-search results carry source-page +
   // thumbnail/url + alt text rather than evidence-quality snippets. Tag as
   // `medium` so the RRF tuning treats them like the general medium pool

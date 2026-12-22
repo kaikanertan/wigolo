@@ -4,7 +4,8 @@ import { getConfig } from '../config.js';
 import { createLogger } from '../logger.js';
 import { BrowserSelector, type SelectionStrategy } from './browser-selector.js';
 import { executeActions } from './action-executor.js';
-import { abortRejection } from '../util/abort.js';
+import { abortRejection, anySignal } from '../util/abort.js';
+import { isShuttingDown, shutdownSignal, throwIfShuttingDown } from '../util/shutdown.js';
 import { settlePage, toCompleteness } from './settle.js';
 import { DOM_VERDICT_SOURCE, type DomVerdict } from './hydration-probe.js';
 import type { ContentCompleteness } from '../types.js';
@@ -13,6 +14,7 @@ import { playwrightProxyOption } from './proxy-credentials.js';
 import { redactUrl } from '../util/redact-url.js';
 import { isAntiBotStatus, hasBrowserChallengeBody, isChallengeShell, isChallengeResponse, stillShowingChallenge, hasChallengeHeader, isNearEmptyBody } from './tls-tier.js';
 import { pollUntilCleared, type ClearanceCookie } from './challenge-completion.js';
+import { isBlockPageAfterPass } from './blocked-page.js';
 import { classifyChallenge, classifyImageSubType } from './challenge-classify.js';
 import { runSolveLadder, type SolveLadderResult } from './solve-ladder.js';
 import { autoPassChallenge } from './auto-pass.js';
@@ -20,11 +22,13 @@ import { aiSolveChallenge, type ImageSolveSubType, type WidgetImage } from './ai
 import { humanSolveChallenge } from './human-solve.js';
 import { connectScrapingBrowser } from './scraping-browser.js';
 import { cdpDirectFetch } from './cdp-direct.js';
+import { browserInstalledOnDisk } from './browser-acquire.js';
 import { resolveStealthUA, stealthLaunchArgs, stealthContextOptions, parseChromeMajor, resolveStealthLauncher, recordLaunchedChromeMajor, STEALTH_INIT_SCRIPT } from './stealth.js';
 import { humanizePage } from './behavior.js';
 import { recordDomainClearance, clearDomainClearance } from '../cache/store.js';
 import { CLEARANCE_COOKIE_NAME, clearanceExpiresIso } from './clearance-reuse.js';
 import { guardResolvedHost } from '../watch/ssrf.js';
+import { BrowserLaunchError } from './machine-failure.js';
 import type { RawFetchResult, BrowserType, ActionResult, BrowserAction, ChallengeClass, SolveMethod } from '../types.js';
 
 /**
@@ -272,9 +276,12 @@ function getLauncher(type: BrowserType) {
 
 interface TypePool {
   browser: Browser | null;
+  // The browser start in progress, shared by every caller that arrives while
+  // it runs so overlapping starts launch one browser, not one each.
+  launching: Promise<Browser> | null;
   pool: BrowserContext[];
   activeCount: number;
-  waitQueue: Array<(ctx: BrowserContext) => void>;
+  waitQueue: Array<{ resolve: (ctx: BrowserContext) => void; reject: (err: unknown) => void }>;
   idleTimers: Map<BrowserContext, ReturnType<typeof setTimeout>>;
 }
 
@@ -315,6 +322,7 @@ export class MultiBrowserPool {
     for (const type of types) {
       this.pools.set(type, {
         browser: null,
+        launching: null,
         pool: [],
         activeCount: 0,
         waitQueue: [],
@@ -366,20 +374,34 @@ export class MultiBrowserPool {
     return this.selector.select();
   }
 
-  private async launchBrowser(type: BrowserType): Promise<Browser> {
+  private launchBrowser(type: BrowserType): Promise<Browser> {
     const typePool = this.pools.get(type)!;
-    if (!typePool.browser) {
-      const launcher = getLauncher(type);
-      const cfg = getConfig();
-      const proxy = playwrightProxyOption(cfg.proxyUrl, cfg.useProxy);
-      log.debug('launching browser', { type, proxied: proxy !== undefined });
-      typePool.browser = await launcher.launch({
+    if (typePool.browser) return Promise.resolve(typePool.browser);
+    if (isShuttingDown()) return Promise.reject(shutdownSignal().reason);
+    if (this.shutdownCalled) return Promise.reject(new Error('browser pool is shut down'));
+    typePool.launching ??= this.startBrowser(type, typePool).finally(() => {
+      typePool.launching = null;
+    });
+    return typePool.launching;
+  }
+
+  private async startBrowser(type: BrowserType, typePool: TypePool): Promise<Browser> {
+    const launcher = getLauncher(type);
+    const cfg = getConfig();
+    const proxy = playwrightProxyOption(cfg.proxyUrl, cfg.useProxy);
+    log.debug('launching browser', { type, proxied: proxy !== undefined });
+    let browser: Browser;
+    try {
+      browser = await launcher.launch({
         headless: true,
         env: sanitizedChildEnv({ stripProxy: true }),
         ...(proxy ? { proxy } : {}),
       });
+    } catch (err) {
+      throw new BrowserLaunchError(err);
     }
-    return typePool.browser;
+    typePool.browser = browser;
+    return browser;
   }
 
   /**
@@ -422,15 +444,25 @@ export class MultiBrowserPool {
 
     if (typePool.activeCount < maxBrowsers) {
       typePool.activeCount++;
-      const browser = await this.launchBrowser(type);
-      // acceptDownloads lets a PDF (or other binary) response be captured as a
-      // download rather than triggering an unhandled navigation error. Harmless
-      // for normal navigations — no download event fires.
-      return browser.newContext({ acceptDownloads: true });
+      try {
+        const browser = await this.launchBrowser(type);
+        // acceptDownloads lets a PDF (or other binary) response be captured as a
+        // download rather than triggering an unhandled navigation error. Harmless
+        // for normal navigations — no download event fires.
+        return await browser.newContext({ acceptDownloads: true });
+      } catch (err) {
+        // A failed start holds no context: free the slot, and give a fetch
+        // queued behind it its own attempt rather than leaving it waiting for
+        // a release that will never come.
+        typePool.activeCount--;
+        const next = typePool.waitQueue.shift();
+        if (next) this.acquireForType(type).then(next.resolve, next.reject);
+        throw err;
+      }
     }
 
-    return new Promise<BrowserContext>((resolve) => {
-      typePool.waitQueue.push(resolve);
+    return new Promise<BrowserContext>((resolve, reject) => {
+      typePool.waitQueue.push({ resolve, reject });
     });
   }
 
@@ -440,8 +472,7 @@ export class MultiBrowserPool {
     const typePool = this.pools.get(type)!;
 
     if (typePool.waitQueue.length > 0) {
-      const resolve = typePool.waitQueue.shift()!;
-      resolve(ctx);
+      typePool.waitQueue.shift()!.resolve(ctx);
       return;
     }
 
@@ -463,15 +494,27 @@ export class MultiBrowserPool {
   // Acquire a dedicated-stealth concurrency slot. Resolves immediately when a
   // slot is free, otherwise queues until a release frees one. Default limit is
   // config.maxBrowsers so the hardened path shares the same overall cap as the
-  // pooled path.
-  private acquireStealthSlot(): Promise<void> {
+  // pooled path. When the caller's signal aborts, a queued waiter leaves the
+  // queue and rejects, so it never takes a slot a later release frees.
+  private acquireStealthSlot(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const limit = getConfig().maxBrowsers;
     if (this.stealthActive < limit) {
       this.stealthActive++;
       return Promise.resolve();
     }
-    return new Promise<void>((resolve) => {
-      this.stealthWaitQueue.push(resolve);
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const i = this.stealthWaitQueue.indexOf(waiter);
+        if (i !== -1) this.stealthWaitQueue.splice(i, 1);
+        reject(signal!.reason);
+      };
+      const waiter = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      this.stealthWaitQueue.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -510,7 +553,11 @@ export class MultiBrowserPool {
    * optional dep absent (or `stealthDriver: 'playwright'`, or firefox/webkit)
    * falls back to the standard launcher silently.
    */
-  private async launchDedicatedStealthBrowser(type: BrowserType, forceNoProxy = false): Promise<Browser> {
+  private async launchDedicatedStealthBrowser(
+    type: BrowserType,
+    forceNoProxy = false,
+    forceBundled = false,
+  ): Promise<Browser> {
     const cfg = getConfig();
     const standard = getLauncher(type);
     // `resolveStealthLauncher` proves the hardened driver IMPORTS — never that
@@ -547,10 +594,14 @@ export class MultiBrowserPool {
      * point there is nothing left to fall back to.
      */
     const launchWithFallback = async (opts: Record<string, unknown>): Promise<Browser> => {
+      // Every launch here, fallbacks included, bypasses launchBrowser's check;
+      // a stop that began during an earlier attempt starts no further browser.
+      throwIfShuttingDown();
       if (!usingHardened) return standard.launch(opts);
       try {
         return await hardened.launch(opts);
       } catch (err) {
+        throwIfShuttingDown();
         this.resolvedStealthDriver = 'standard';
         log.warn('hardened stealth driver could not launch, using the standard browser driver', {
           type,
@@ -559,6 +610,10 @@ export class MultiBrowserPool {
         return standard.launch(opts);
       }
     };
+
+    // A retry after the installed Chrome was challenged. Leaves the cached
+    // channel probe alone so later reads still prefer the installed Chrome.
+    if (forceBundled) return launchWithFallback(baseOpts);
 
     // Only chromium supports the authentic installed-browser channel. For
     // firefox/webkit (or a 'chromium'-forced config) launch bundled directly.
@@ -597,7 +652,62 @@ export class MultiBrowserPool {
     }
   }
 
+  /**
+   * The context to drive on a CDP-attached browser: its existing default
+   * context, or a new one seeded with the auth storage state. An existing
+   * context belongs to the remote browser and cannot take a storage state
+   * after creation, so the state is not applied there; say so rather than
+   * fetch as a logged-out visitor silently.
+   */
+  private async cdpContext(browser: Browser, storageStatePath?: string): Promise<BrowserContext> {
+    const contexts = browser.contexts();
+    if (contexts.length > 0) {
+      if (storageStatePath) {
+        log.warn('auth storage state not applied: the CDP browser already has a context, which keeps its own cookies');
+      }
+      return contexts[0];
+    }
+    return browser.newContext(storageStatePath ? { storageState: storageStatePath } : undefined);
+  }
+
+  /**
+   * A context of its own on the shared browser, seeded with the auth storage
+   * state. Never pooled (the state is one caller's cookies), so it bypasses the
+   * pool's activeCount; it takes a dedicated-fetch slot instead, so a burst of
+   * authenticated fetches waits at maxBrowsers like a burst of stealth ones.
+   * On success the caller owns the slot and the context and releases both in
+   * its cleanup; on failure the slot is released here.
+   */
+  private async openAuthContext(
+    type: BrowserType,
+    storageStatePath: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserContext> {
+    await this.acquireStealthSlot(signal);
+    try {
+      const browser = await this.launchBrowser(type);
+      return await browser.newContext({ acceptDownloads: true, storageState: storageStatePath });
+    } catch (err) {
+      this.releaseStealthSlot();
+      throw err;
+    }
+  }
+
   async fetchWithBrowser(url: string, options: BrowserFetchOptions = {}): Promise<RawFetchResult> {
+    // No browser of any kind (pooled, dedicated stealth, raw-CDP) starts once
+    // the pool is closed. A server shutdown cancels a browser fetch, in flight
+    // or new, through the same signal check as the caller's own deadline.
+    throwIfShuttingDown();
+    if (this.shutdownCalled) throw new Error('browser pool is shut down');
+    const scope = anySignal(options.signal ? [options.signal, shutdownSignal()] : [shutdownSignal()]);
+    try {
+      return await this.fetchWithBrowserNow(url, { ...options, signal: scope.signal });
+    } finally {
+      scope.cleanup();
+    }
+  }
+
+  private async fetchWithBrowserNow(url: string, options: BrowserFetchOptions): Promise<RawFetchResult> {
     // Bail out immediately if the caller's budget is already exhausted.
     if (options.signal?.aborted) throw options.signal.reason;
 
@@ -616,6 +726,10 @@ export class MultiBrowserPool {
     // abort) fall through to the normal browser tier UNCHANGED. The rung makes no
     // claim to beat the existing stealth/patchright tier — it is a live-evaluation
     // escalation only, and never hard-fails a fetch.
+    let forceBundled = false;
+    // The engine a bundled retry runs on, resolved once so the presence probe
+    // and the launch agree.
+    let retryType: BrowserType | undefined;
     if (config.cdpDirect !== 'off') {
       const contentOnly =
         !options.actions?.length &&
@@ -631,20 +745,37 @@ export class MultiBrowserPool {
           signal: options.signal,
           timeoutMs: options.timeoutMs,
         });
-        if (direct) {
+        if (direct && !('challenged' in direct)) {
           log.info('cdp-direct rung served content', { url });
           return direct;
         }
-        log.debug('cdp-direct rung returned null, falling back to browser tier', { url });
         if (options.signal?.aborted) throw options.signal.reason;
+        if (direct) {
+          // Some sites challenge the installed Chrome on every try and still
+          // serve the bundled browser. Retry once there when it is on disk;
+          // never run the installed Chrome a second time for this read.
+          retryType = this.resolveType(options.browserType, url);
+          if (!browserInstalledOnDisk([retryType])) {
+            log.info('installed Chrome was challenged and no bundled browser is present, reporting blocked', { url });
+            throw new ChallengeBlockedError(url, undefined, undefined, undefined, {
+              challengeClass: direct.challengeClass,
+              solveMethod: null,
+            });
+          }
+          log.info('installed Chrome was challenged, retrying once on the bundled browser', { url });
+          forceBundled = true;
+        } else {
+          log.debug('cdp-direct rung returned null, falling back to browser tier', { url });
+        }
       }
     }
 
     let ctx: BrowserContext;
     let cdpBrowser: Browser | null = null;
     let resolvedType: BrowserType;
-    // A dedicated stealth fetch owns its context (and a throwaway browser) and
-    // must close both at end-of-fetch instead of releasing to the shared pool.
+    // A dedicated fetch (stealth, or one carrying an auth storage state) owns its
+    // context (and, for stealth, a throwaway browser) and must close them at
+    // end-of-fetch instead of releasing to the shared pool.
     let dedicated = false;
     let dedicatedBrowser: Browser | null = null;
     let stealthSlotHeld = false;
@@ -653,6 +784,17 @@ export class MultiBrowserPool {
     // on the stealth path (resolveStealthUA); the pooled/CDP default is read
     // from the live page below when we actually mint a clearance.
     let advertisedUa: string | null = null;
+    // A context on the local browser: the pooled one, or, for a fetch carrying an
+    // auth storage state, a dedicated context seeded with it (never pooled). Used
+    // by the auth branch below and by the CDP / hosted-browser fallbacks, so a
+    // failed remote connection never degrades an authenticated fetch to anonymous.
+    const localContext = async (type: BrowserType): Promise<BrowserContext> => {
+      if (!options.storageStatePath) return this.acquireForType(type);
+      const authCtx = await this.openAuthContext(type, options.storageStatePath, options.signal);
+      dedicated = true;
+      stealthSlotHeld = true;
+      return authCtx;
+    };
 
     // OFF by default: only reach the hosted scraping-browser rung when it is
     // explicitly configured (`scrapingBrowserWss`) AND the caller did not already
@@ -673,14 +815,18 @@ export class MultiBrowserPool {
       try {
         log.info('connecting via CDP', { cdpUrl: redactUrl(options.cdpUrl) });
         cdpBrowser = await chromium.connectOverCDP(options.cdpUrl);
-        const contexts = cdpBrowser.contexts();
-        ctx = contexts.length > 0 ? contexts[0] : await cdpBrowser.newContext();
+        ctx = await this.cdpContext(cdpBrowser, options.storageStatePath);
       } catch (err) {
         log.warn('CDP connection failed, falling back to launch', {
           cdpUrl: redactUrl(options.cdpUrl),
           error: err instanceof Error ? err.message : String(err),
         });
-        ctx = await this.acquireForType(resolvedType);
+        // connectOverCDP may have succeeded before the context failed. Drop that
+        // connection now: left set, the finally would close it and never release
+        // or close the local fallback context below.
+        await cdpBrowser?.close().catch(() => {});
+        cdpBrowser = null;
+        ctx = await localContext(resolvedType);
       }
     } else if (scrapingWss) {
       // Hosted scraping-browser rung (opt-in). Reuse the P8 connector: it
@@ -698,8 +844,7 @@ export class MultiBrowserPool {
         // finally closes it (never released to the local pool).
         cdpBrowser = scrapingHandle.browser;
         try {
-          const contexts = cdpBrowser.contexts();
-          ctx = contexts.length > 0 ? contexts[0] : await cdpBrowser.newContext();
+          ctx = await this.cdpContext(cdpBrowser, options.storageStatePath);
         } catch (err) {
           // This runs BEFORE the main try/finally, so a context failure here
           // would strand the hosted browser — and a hosted one keeps running
@@ -709,16 +854,16 @@ export class MultiBrowserPool {
           });
           await scrapingHandle.close().catch(() => {});
           cdpBrowser = null;
-          ctx = await this.acquireForType(resolvedType);
+          ctx = await localContext(resolvedType);
         }
       } else {
         // Off / bad scheme / connect failed → graceful fall back to launch.
-        ctx = await this.acquireForType(resolvedType);
+        ctx = await localContext(resolvedType);
       }
     } else if (useStealth) {
-      resolvedType = this.resolveType(options.browserType, url);
+      resolvedType = retryType ?? this.resolveType(options.browserType, url);
       // Bound concurrency BEFORE launching so a burst cannot exceed the cap.
-      await this.acquireStealthSlot();
+      await this.acquireStealthSlot(options.signal);
       stealthSlotHeld = true;
       dedicated = true;
       log.debug('fetching with browser (anti-bot fingerprint hardening)', { url, type: resolvedType });
@@ -734,7 +879,8 @@ export class MultiBrowserPool {
       // success path the catch never runs, so the finally below stays the sole
       // releaser — no double-release.
       try {
-        dedicatedBrowser = await this.launchDedicatedStealthBrowser(resolvedType, options.forceNoProxy);
+        dedicatedBrowser = await this.launchDedicatedStealthBrowser(resolvedType, options.forceNoProxy, forceBundled)
+          .catch((err: unknown) => { throw new BrowserLaunchError(err); });
         // UA/platform coherence (T1-C). The advertised UA MUST match the actual
         // runtime: its platform token reflects the real OS (process.platform)
         // and its Chrome major reflects the ACTUAL launched browser's version
@@ -759,7 +905,10 @@ export class MultiBrowserPool {
           launchedMajor !== null
             ? resolveStealthUA(process.platform, launchedMajor)
             : resolveStealthUA();
-        ctx = await dedicatedBrowser.newContext(stealthContextOptions(advertisedUa));
+        ctx = await dedicatedBrowser.newContext({
+          ...stealthContextOptions(advertisedUa),
+          ...(options.storageStatePath ? { storageState: options.storageStatePath } : {}),
+        });
         // Guard for context stubs without addInitScript (unit-test mocks).
         if (typeof (ctx as { addInitScript?: unknown }).addInitScript === 'function') {
           await ctx.addInitScript(STEALTH_INIT_SCRIPT);
@@ -777,8 +926,16 @@ export class MultiBrowserPool {
         }
         throw err;
       }
-    } else {
+    } else if (options.storageStatePath) {
       resolvedType = this.resolveType(options.browserType, url);
+      log.debug('fetching with browser (auth storage state)', { url, type: resolvedType });
+      // A storage state is one caller's cookies and origin storage. Seeded onto a
+      // pooled context it would be handed to every later fetch that reuses that
+      // context, so this fetch gets its own context on the shared browser, closed
+      // in the finally like a dedicated stealth context (the browser stays up).
+      ctx = await localContext(resolvedType);
+    } else {
+      resolvedType = retryType ?? this.resolveType(options.browserType, url);
       log.debug('fetching with browser', { url, type: resolvedType });
       ctx = await this.acquireForType(resolvedType);
     }
@@ -803,10 +960,14 @@ export class MultiBrowserPool {
     } catch (err) {
       // newPage runs before the main try/finally. On the dedicated stealth path
       // a throw here would leak the semaphore slot + orphan the throwaway
-      // browser exactly like the setup above; clean those up and rethrow. The
-      // pooled/CDP paths keep their prior behavior (the context is not
-      // dedicated, so only the rethrow applies).
-      if (dedicated) {
+      // browser exactly like the setup above; clean those up and rethrow. A
+      // CDP or hosted browser connection is closed the same way the finally
+      // would close it. The pooled path keeps its prior behavior (only the
+      // rethrow applies).
+      if (cdpBrowser) {
+        await cdpBrowser.close().catch(() => {});
+        cdpBrowser = null;
+      } else if (dedicated) {
         await ctx.close().catch(() => {});
         await dedicatedBrowser?.close().catch(() => {});
         dedicatedBrowser = null;
@@ -833,10 +994,6 @@ export class MultiBrowserPool {
       page.on('download', (dl) => { capturedDownload = dl; });
     }
 
-    if (options.headers) {
-      await page.setExtraHTTPHeaders(options.headers);
-    }
-
     let statusCode = 200;
     let contentType = '';
     let responseHeaders: Record<string, string> = {};
@@ -858,6 +1015,12 @@ export class MultiBrowserPool {
     let ladderSolveMethod: SolveMethod | null | undefined;
 
     try {
+      // Inside the try so a rejection still runs the cleanup in the finally
+      // (closing a dedicated context, or releasing a pooled one).
+      if (options.headers) {
+        await page.setExtraHTTPHeaders(options.headers);
+      }
+
       // Pre-navigation fetch-time SSRF re-check. `guardFetchUrl` (applied
       // upstream on input + every redirect hop before a fetch reaches the
       // browser tier) only validates the LITERAL host, so a public hostname
@@ -884,6 +1047,10 @@ export class MultiBrowserPool {
           }
         }
       }
+      // The signal may have fired while the page was opening, before its
+      // listener above existed. Checked outside the try below, which would take
+      // a caller's TimeoutError for a navigation timeout.
+      if (options.signal?.aborted) throw options.signal.reason;
       try {
         // Race the navigation against the caller's abort signal so the fetch
         // rejects promptly instead of waiting for the full nav timeout.
@@ -1226,8 +1393,10 @@ export class MultiBrowserPool {
       // clear-check reads as a pass. Label it a block instead of leaking the
       // stub. Runs AFTER networkidle + the hydration probe, so a genuinely
       // cleared page (slow SPA included) has real content and is unaffected.
-      if (enteredChallengePoll && isNearEmptyBody(html)) {
-        log.warn('challenge auto-passed but hydrated body is near-empty — labeling blocked', { url });
+      // A block page ("Request Blocked … you have been blocked") also has no
+      // marker but too much text for the near-empty gate, so it is checked too.
+      if (enteredChallengePoll && (isNearEmptyBody(html) || isBlockPageAfterPass(html))) {
+        log.warn('challenge auto-passed but the hydrated body is a near-empty stub or a block page — labeling blocked', { url });
         throw new ChallengeBlockedError(
           url, undefined, undefined, undefined,
           // A "pass" that hydrated to a near-empty stub never really cleared —
@@ -1292,9 +1461,10 @@ export class MultiBrowserPool {
       if (cdpBrowser) {
         await cdpBrowser.close().catch(() => {});
       } else if (dedicated) {
-        // Dedicated stealth path: close the per-fetch context + throwaway
-        // browser (NEVER release to the shared pool) — guaranteed on abort too
-        // — then free the concurrency slot for the next waiter.
+        // Dedicated stealth or auth-state context: close the per-fetch context
+        // (and the stealth path's throwaway browser) — NEVER release it to the
+        // shared pool — guaranteed on abort too, then free the dedicated-fetch
+        // slot for the next waiter.
         await ctx.close().catch(() => {});
         if (dedicatedBrowser) {
           await dedicatedBrowser.close().catch(() => {});
@@ -1624,6 +1794,12 @@ export class MultiBrowserPool {
       const closePromises = typePool.pool.map(ctx => ctx.close().catch(() => {}));
       typePool.pool = [];
       await Promise.all(closePromises);
+
+      // Wait for a start still in flight so its browser is closed below, not
+      // left running after shutdown returns.
+      if (typePool.launching) {
+        await typePool.launching.catch(() => {});
+      }
 
       if (typePool.browser) {
         await typePool.browser.close().catch(() => {});

@@ -12,16 +12,24 @@ Local-first web intelligence for AI agents — **no keys, no cloud, no metered b
 [![npm downloads](https://img.shields.io/npm/dm/wigolo?color=cb3837&logo=npm&label=downloads)](https://www.npmjs.com/package/wigolo)
 [![GitHub stars](https://img.shields.io/github/stars/KnockOutEZ/wigolo?style=flat&logo=github&color=e3b341)](https://github.com/KnockOutEZ/wigolo/stargazers)
 [![CI](https://img.shields.io/github/actions/workflow/status/KnockOutEZ/wigolo/ci.yml?branch=main&logo=github&label=CI)](https://github.com/KnockOutEZ/wigolo/actions/workflows/ci.yml)
-[![node](https://img.shields.io/badge/node-%E2%89%A520-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![node](https://img.shields.io/badge/node-%E2%89%A522-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![MCP](https://img.shields.io/badge/MCP-server-7c3aed)](https://modelcontextprotocol.io)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](#license)
 [![status](https://img.shields.io/badge/status-public%20beta-b7791f)](#beta--feedback)
 [![follow on X](https://img.shields.io/badge/follow-%40yourtowhid-000000?logo=x&logoColor=white)](https://x.com/yourtowhid)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/BkUUgz2bNF)
 
 <a href="https://trendshift.io/repositories/79424?utm_source=repository-badge&utm_medium=badge&utm_campaign=badge-repository-79424" target="_blank"><img src="https://trendshift.io/api/badge/repositories/79424" alt="wigolo on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/79424?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-79424" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/79424/daily?language=TypeScript" alt="KnockOutEZ%2Fwigolo | Trendshift" width="250" height="55"/></a>
 
-[Quickstart](#quickstart) · [Tools](#tools) · [Why wigolo](#why-its-different) · [Benchmark](#benchmark) · [Docs](docs/README.md) · [Examples](examples/README.md) · [Feedback](#beta--feedback) · [FAQ](#faq)
+<sub>sponsored by</sub><br>
+<a href="https://go.wigolo.app/testmu?ref=readme-top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/testmu-ai-dark.svg"><img alt="TestMu AI" src="assets/sponsors/testmu-ai.svg" height="20"></picture></a>&nbsp;&nbsp;&nbsp;
+<a href="https://go.wigolo.app/agentapigate?ref=readme-top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/agentapigate-dark.svg"><img alt="AgentAPIGate" src="assets/sponsors/agentapigate.svg" height="20"></picture></a>&nbsp;&nbsp;&nbsp;
+<a href="https://go.wigolo.app/byteful?ref=readme-top"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/byteful-dark.svg"><img alt="Byteful" src="assets/sponsors/byteful.svg" height="20"></picture></a>
+
+[Quickstart](#quickstart) · [Tools](#tools) · [Why wigolo](#why-its-different) · [Discord](https://discord.gg/BkUUgz2bNF) · [Sponsors](#sponsors) · [Benchmark](#benchmark) · [Docs](docs/README.md) · [Examples](examples/README.md) · [Licensing](LICENSING.md) · [Feedback](#beta--feedback) · [FAQ](#faq)
+
+**Join the community on [Discord](https://discord.gg/BkUUgz2bNF)** — questions, help, and what's being built next.
 
 New features and updates ship steadily. Follow <a href="https://x.com/yourtowhid"><b>@yourtowhid on X</b></a> for all of it and new ways to use wigolo, and reach out there for collaborations or feedback · also on <a href="https://www.linkedin.com/in/yourtowhid/">LinkedIn</a>
 
@@ -44,7 +52,7 @@ npx wigolo init                              # set up the local engine — any s
 npx wigolo init --agents=claude-code,cursor  # …or set up + wire your day-to-day agents in one command
 ```
 
-Requires **Node ≥ 20** and ~1.5 GB of free disk on macOS, Linux, or Windows. Bare `init` sets up the local engine: it downloads the browser engine and on-device models, runs a health check, and reports each component. Adding `--agents` wires the named agents in the same run, so a coding agent you use daily is ready in one command.
+Requires **Node ≥ 22** and ~1.5 GB of free disk on macOS, Linux, or Windows. Bare `init` sets up the local engine: it downloads the browser engine and on-device models, runs a health check, and reports each component. Adding `--agents` wires the named agents in the same run, so a coding agent you use daily is ready in one command.
 
 - **Supported agents** — `--agents` takes any of `claude-code` · `cursor` · `codex` · `gemini-cli` · `opencode` · `vscode` · `windsurf` · `zed` · `antigravity` (comma-separated); wigolo writes the MCP config and, where supported, instructions for each.
 - **Any other setup** — any MCP client, agent framework, or self-hosted agent registers `npx -y wigolo` in its own MCP config. The [installation guide](docs/installation.md) has the exact config block for every client, plus Docker, Homebrew, and single-file-binary channels.
@@ -73,7 +81,7 @@ Any provider works (`anthropic` · `openai` · `groq`), or stay fully local and 
 
 ## What your agent gets back
 
-Every search result is evidence the agent can act on. It carries a verbatim excerpt pinned to its exact position in the source, a citation ID the agent can quote, and a score it can inspect (abridged real shape):
+Every search result carries a title, URL, snippet and a score the agent can inspect. With `read: N`, wigolo also reads the top N pages (up to 3) and returns evidence: a verbatim excerpt pinned to its exact position in the source, and a citation ID the agent can quote (abridged real shape):
 
 ```jsonc
 {
@@ -96,7 +104,7 @@ Weak results get flagged as junk by wigolo's own scorer. Failed engines are repo
 
 | Tool | What it does |
 |------|--------------|
-| 🔎 `search` | Multi-engine web search (18 direct adapters) with rank fusion, ML reranking, and an explainable per-result score. Pass a query **array** for parallel breadth. Scope by domain and time range, match an exact phrase, or return image results. |
+| 🔎 `search` | Multi-engine web search (18 direct adapters) with rank fusion and an explainable per-result score. Set `search_depth` to `deep` to opt into model reranking. Pass a query **array** for parallel breadth. Scope by domain and time range, match an exact phrase, or return image results. |
 | 📄 `fetch` | Load one URL through a tiered router that auto-escalates from plain HTTP to a headless browser engine on anti-bot challenges or SPA shells. Clean markdown + metadata + links. Handles PDFs, a single-heading `section`, authenticated sessions, and page actions (click / type / scroll / screenshot). |
 | 🕸️ `crawl` | Multi-page crawl — BFS, DFS, sitemap, or map-only. Per-domain rate limits, robots.txt respect, boilerplate dedup. |
 | 🧩 `extract` | Structured data from a page: tables, metadata, JSON-LD, brand identity, named schemas (Article / Recipe / Product / …), or any custom JSON Schema. |
@@ -106,6 +114,8 @@ Weak results get flagged as junk by wigolo's own scorer. Failed engines are repo
 | 🤖 `agent` | Autonomous gather loop: plan → search → fetch → extract → synthesize, with a step log, time budget, and optional output schema. |
 | 🔁 `diff` + ⏱️ `watch` | See exactly what changed on a page since last visit; re-check on demand and deliver changes to a webhook. |
 
+The MCP server lists the first four by default, to keep your agent's context small; set `WIGOLO_TOOLS=all` (or `wigolo mcp --tools all`) to list the rest too. [Details](docs/tools.md).
+
 Every tool also runs from the terminal (`wigolo search "…" --json`), from an interactive shell with NDJSON piping (`wigolo shell`), over REST, and through the SDKs — [CLI reference](docs/cli.md). Per-tool guides with the full parameter set are in [docs/tools.md](docs/tools.md); runnable examples are in [examples/](examples/README.md).
 
 ## Why it's different
@@ -114,7 +124,7 @@ wigolo isn't a free stand-in for the paid tools — it's built to match them. It
 
 - **Built for agents.** One MCP call fans out many queries across many engines in parallel, which a serial host tool-loop can't replicate. Every result carries transparent per-result scoring, and output is budget-aware.
 - **Honest output.** Stale cache, failed fetches, degraded backends, and truncation are surfaced in the result. When a bot-protected page can't be read, you get a labeled `blocked_by_challenge` failure, not a challenge shell returned as content.
-- **$0 per query, free to re-query.** Default search talks to public engines through direct adapters; the reranker and embeddings run on-device. Every response is cached, so asking again is instant and costs nothing.
+- **$0 per query, free to re-query.** Default search talks to public engines through direct adapters and ranks results without a model. Deep search can rerank results on-device. Every response is cached, so asking again is instant and costs nothing.
 - **Private by default.** Cache, embeddings, models, and config live under `~/.wigolo/`. Nothing reaches a third party unless you explicitly opt into an LLM for synthesis.
 
 Here's what one real result looks like, dissected. It includes the failed engine and the weak result, because those are part of the answer too:
@@ -140,21 +150,23 @@ One cold query ran live inside a single **Claude Fable 5** session, fanned out t
 
 </div>
 
+To rerun wigolo's own measurements and compare a build with its earlier versions, see [Measurements](docs/measurements.md).
+
 ### How it compares
 
 | | wigolo | Firecrawl | Exa | Tavily |
 |---|:---:|:---:|:---:|:---:|
-| Multi-engine web search | ✅ | ✅ | ✅ | ✅ |
+| Web search | ✅ | ✅ | ✅ | ✅ |
 | Fetch & structured extraction | ✅ | ✅ | ✅ | ✅ |
 | Whole-site crawl & map | ✅ | ✅ | — | ✅ |
 | Verbatim excerpts pinned to byte-offset source spans | ✅ | — | — | — |
 | Explainable per-result score decomposition | ✅ | — | — | — |
 | Persistent local memory — re-query instantly, offline | ✅ | — | — | — |
-| Query data stays on your machine | ✅ | — | — | — |
-| API key / account | none | required | required | required |
-| Cost per query | $0 | metered | metered | metered |
+| Query data stays on your machine | ✅ | local binary: by default search and pages it cannot fetch go to the cloud; can be turned off | — | — |
+| API key / account | none | optional (rate-capped keyless tier for search and scrape) | required | optional for search and extract (fair-use limit) |
+| Cost per query | $0 | free tier, then credits | metered | free tier, then credits |
 
-<sub>Feature standing as of July 2026 — check each vendor's docs for current state.</sub>
+<sub>Checked against each vendor's public docs and pricing pages on 29 November 2026. “—” means the feature is not listed there. Check each vendor's docs for current state.</sub>
 
 That last row compounds, because agents ask in bursts:
 
@@ -238,7 +250,7 @@ docker run -p 3333:3333 -v wigolo-data:/data \
   ghcr.io/knockoutez/wigolo serve --host 0.0.0.0
 ```
 
-The slim image lazy-loads models into the volume; `:full` preinstalls the browser engine. Also on Docker Hub as `towhid69420/wigolo`. → [installation & all channels](docs/installation.md)
+The slim image lazy-loads models into the volume; `ghcr.io/knockoutez/wigolo:latest-full` preinstalls the browser engine. Versioned releases use the same `-full` suffix (for example, `0.4.0-full`). Also on Docker Hub as `towhid69420/wigolo`. → [installation & all channels](docs/installation.md)
 
 ### Agent skills
 
@@ -275,7 +287,7 @@ flowchart TD
     C --> T2["cache · find_similar · research · agent"]
 
     T1 --> F["⚙️ Fetch router<br/>tiered escalation, learned per domain"]
-    T1 --> S["⚙️ Search<br/>18 engines → rank fusion → ML rerank<br/><i>explainable evidence score</i>"]
+    T1 --> S["⚙️ Search<br/>18 engines → rank fusion<br/>Optional model reranking for deep search<br/><i>explainable evidence score</i>"]
     T2 --> DB[("🗄️ Local cache<br/>keyword + vector index")]
     T2 --> ML["🧠 On-device ML<br/>embeddings + reranker"]
 
@@ -295,6 +307,46 @@ flowchart TD
 - **Code beats model.** Deterministic work stays off the LLM: canonicalization, rank fusion, dedup, and schema matching. The model is reserved for judgment, opt-in, and capped per request. LLM-filled fields are checked against the source and nulled if absent.
 - **Signal-driven routing.** The fetch ladder escalates to a real browser on observable signals, not domain guesses: SPA markers, challenge bodies, thin content. It learns per domain, unlearns when a site stops needing it, and `wigolo tune list` shows you exactly what it learned.
 - **Reads pages the way a browser does.** Tiered fetching waits out interstitial challenges and reuses clearances per domain, politely: robots.txt respected, per-domain rate limits, research-grade volumes. When a wall stays up, the failure is labeled and reported.
+- **Searches Bing as one browser.** Bing requests go out with one fixed browser identity in one session, warmed once and kept in memory only. This uses the optional TLS-impersonation component, pinned to the exact version that was tested. Without it, Bing falls back to plain requests and the engine telemetry marks its transport `degraded`.
+
+### Dependencies
+
+<details>
+<summary>Every package wigolo installs, and what it is for</summary>
+
+| Package | Used for |
+|---|---|
+| `@modelcontextprotocol/sdk` | MCP server (stdio and HTTP) |
+| `undici` | HTTP fetching, proxies, pinned DNS |
+| `playwright` | browser engine for JS-rendered pages |
+| `linkedom` | HTML parsing for engines and extractors |
+| `defuddle`, `@mozilla/readability`, `turndown` | content extraction and HTML-to-Markdown |
+| `pdf-parse` | PDF text extraction |
+| `sharp` | brand colour palette from images |
+| `better-sqlite3`, `sqlite-vec` | local cache: keyword and vector index |
+| `fastembed` | on-device embeddings |
+| `@huggingface/transformers` | on-device reranker |
+| `gpt-tokenizer` | token budgets for responses |
+| `tinyld` | language detection for search results |
+| `ajv` | REST request validation |
+| `@anthropic-ai/sdk`, `openai`, `@google/genai`, `groq-sdk` | optional cloud LLM synthesis |
+| `ink`, `react`, `@inkjs/ui`, `@inquirer/prompts` | setup and settings screens |
+| `chalk`, `ora`, `cli-progress` | CLI colour, spinners and download progress |
+| `@iarna/toml` | reading and writing agent config files in TOML |
+
+Optional, installed when the platform supports them and loaded only if present:
+
+| Package | Used for |
+|---|---|
+| `@napi-rs/keyring` | storing API keys in the OS keychain |
+| `wreq-js` | TLS-impersonation fetch tier |
+| `patchright` | stealth browser driver |
+| `chrome-remote-interface` | direct browser-protocol connection |
+| `@anush008/tokenizers-linux-arm64-gnu` | embedding tokenizer binary on Linux arm64 |
+
+A unit test fails if a runtime dependency is no longer imported anywhere in `src/`.
+
+</details>
 
 ## Configuration
 
@@ -321,17 +373,17 @@ export WIGOLO_EAGER_WARMUP=1                        # pay the ~1s model load up 
 **[docs/](docs/README.md)** — the complete manual:
 [getting started](docs/getting-started.md) · [installation & channels](docs/installation.md) · [configuration](docs/configuration.md) · [tools reference](docs/tools.md) · [CLI & shell](docs/cli.md) · [REST API](docs/rest-api.md) · [SDKs & integrations](docs/sdks.md) · [self-hosting](docs/self-hosting.md) · [agent skills](docs/skills.md) · [plugins](docs/plugins.md) · [troubleshooting & FAQ](docs/troubleshooting.md) · [privacy & security](docs/privacy-security.md)
 
-**[examples/](examples/README.md)** — runnable, each with a README (and most with a terminal recording): one-shot CLI, NDJSON shell pipelines, REST via curl, TypeScript & Python SDKs, Vercel AI SDK tools, pointing self-hosted n8n at a remote wigolo, watch-with-webhook, and writing your own search-engine plugin. The docs are also rendered on the site at **[knockoutez.github.io/wigolo/docs](https://knockoutez.github.io/wigolo/docs/)**.
+**[examples/](examples/README.md)** — runnable, each with a README (and most with a terminal recording): one-shot CLI, NDJSON shell pipelines, REST via curl, TypeScript & Python SDKs, Vercel AI SDK tools, pointing self-hosted n8n at a remote wigolo, watch-with-webhook, and writing your own search-engine plugin. The docs are also rendered on the site at **[wigolo.app/docs](https://wigolo.app/docs/)**.
 
 ## Beta & feedback
 
-wigolo is in **public beta**. Everything documented here works and is held to a 7,600-test suite; it's stable, and beta is about the polish bar. It stays beta until enough people have used it, kicked it, and starred it that calling it v1 means something. Your feedback shapes what comes next, and every report is read, usually the same day:
+wigolo is in **public beta**. Everything documented here works and is covered by an automated test suite; it's stable, and beta is about the polish bar. It stays beta until enough people have used it, kicked it, and starred it that calling it v1 means something. Your feedback shapes what comes next, and every report is read, usually the same day:
 
 - 🐛 **[Report a bug](https://github.com/KnockOutEZ/wigolo/issues/new?template=bug_report.yml)** — broke, misbehaved, surprised you
 - 💡 **[Request a feature](https://github.com/KnockOutEZ/wigolo/issues/new?template=feature_request.yml)** — something it should do
 - 💬 **[Ask anything](https://github.com/KnockOutEZ/wigolo/discussions)** — questions, setups, show & tell
 
-If wigolo earns a place in your setup, three things keep it going: a ⭐ **star** (it's how open source gets found), a **[☕ coffee](https://buymeacoffee.com/knockoutez)** (there's no paid tier and never will be), or **[an email](mailto:ktowhid20@gmail.com)** that goes straight to the one developer who wrote the code.
+If wigolo earns a place in your setup, three things keep it going: a ⭐ **star** (it's how open source gets found), a **[☕ coffee](https://buymeacoffee.com/knockoutez)** (the open-source version is the full product; commercial licenses fund it, not gated features), or **[an email](mailto:ktowhid20@gmail.com)** that goes straight to the one developer who wrote the code.
 
 ## Troubleshooting
 
@@ -339,8 +391,9 @@ If wigolo earns a place in your setup, three things keep it going: a ⭐ **star*
 
 - **Slow or failed downloads** — re-run `wigolo warmup --all` (or `--browser` / `--embeddings` / `--reranker`); they resume and retry.
 - **Browser won't launch on Linux** — `wigolo warmup --browser` installs the OS libraries (or prints the exact command).
-- **Native build error / unusual Node** — use an LTS: **Node 20, 22, or 24**.
+- **Native build error / unusual Node** — use an LTS — **Node 22 or 24** — or Node 26 (supported; Current until it becomes LTS).
 - **Behind a proxy** — `USE_PROXY=true` + `PROXY_URL`; add `NODE_EXTRA_CA_CERTS` for TLS-inspecting proxies.
+- **Your agent asks permission on every call** — allow the tools in your client, then restart it; rules are read at session start. [Details](docs/troubleshooting.md#your-agent-keeps-asking-permission).
 
 The full guide covers per-symptom fixes, a "what still works when X fails" map, platform notes (incl. linux-arm64), and offline installs: **[docs/troubleshooting.md](docs/troubleshooting.md)**.
 
@@ -349,7 +402,7 @@ The full guide covers per-symptom fixes, a "what still works when X fails" map, 
 <details>
 <summary><b>Free? What's the catch?</b></summary>
 
-No catch by design. The expensive parts (ranking, embeddings, the browser engine) run on *your* hardware, so there's no per-query cost to recover and no reason for a meter. It's sustained by donations, and the AGPL license legally prevents a switch into a closed hosted product.
+No catch by design. The expensive parts (ranking, embeddings, the browser engine) run on *your* hardware, so there's no per-query cost to recover and no reason for a meter. It's funded by commercial licenses and sponsors, and the AGPL legally prevents a switch into a closed hosted product.
 
 </details>
 
@@ -375,9 +428,9 @@ wigolo reads the public web the way a browser does: robots.txt respected by defa
 </details>
 
 <details>
-<summary><b>AGPL — can I use this at work?</b></summary>
+<summary><b>Can I use this at work?</b></summary>
 
-Yes, freely, company-wide. The license only bites if you *modify wigolo and run it as a network service*, in which case you must publish those modifications; using it as a local dev tool carries zero obligation. For commercial-licensing questions, reach out.
+Yes. If you're a company or building a commercial product on wigolo, please take a commercial license or sponsor the project. See [LICENSING.md](LICENSING.md).
 
 </details>
 
@@ -394,9 +447,50 @@ That's the on-device brain: a full browser engine plus the ranking and embedding
 - **PyPI** — [`wigolo`](https://pypi.org/project/wigolo/) *(Python SDK)*
 - **Docker** — [`ghcr.io/knockoutez/wigolo`](https://github.com/KnockOutEZ/wigolo/pkgs/container/wigolo) · [`towhid69420/wigolo`](https://hub.docker.com/r/towhid69420/wigolo)
 - **Official MCP Registry** — `io.github.KnockOutEZ/wigolo`
-- **Directories** — [Glama](https://glama.ai/mcp/servers/KnockOutEZ/wigolo) · [Smithery](https://smithery.ai/server/ktowhid20/wigolo) · [mcp.so](https://mcp.so/server/wigolo/KnockOutEZ) · [LobeHub](https://lobehub.com/mcp/knockoutez-wigolo)
+- **Directories** — [Glama](https://glama.ai/mcp/servers/KnockOutEZ/wigolo) · [mcp.so](https://mcp.so/server/wigolo/KnockOutEZ) · [LobeHub](https://lobehub.com/mcp/knockoutez-wigolo)
 
 Homebrew, `curl | sh`, and the single-file binary are covered in the [installation guide](docs/installation.md). Use one channel per machine; they all share `~/.wigolo`.
+
+## Sponsors
+
+Thank you to the sponsors below, who help keep wigolo maintained and free for everyone to use. Their support goes straight into the work.
+
+<div align="center">
+
+<a href="https://go.wigolo.app/testmu?ref=readme">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/testmu-ai-dark.svg">
+<img alt="TestMu AI" src="assets/sponsors/testmu-ai.svg" height="32">
+</picture>
+</a>
+
+<sub>**[TestMu AI](https://go.wigolo.app/testmu?ref=readme)** (formerly LambdaTest) is the world's first full-stack agentic AI quality engineering platform, trusted by 18,000+ enterprises.</sub>
+
+<br>
+
+<a href="https://go.wigolo.app/agentapigate?ref=readme">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/agentapigate-dark.svg">
+<img alt="AgentAPIGate" src="assets/sponsors/agentapigate.svg" height="32">
+</picture>
+</a>
+
+<sub>**[AgentAPIGate](https://go.wigolo.app/agentapigate?ref=readme)** — Real-time X/Twitter, LinkedIn and TikTok data over MCP: 300+ APIs for platforms that need a login. $5 free credit with code WIGOLO.</sub>
+
+<br>
+
+<a href="https://go.wigolo.app/byteful?ref=readme">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/byteful-dark.svg">
+<img alt="Byteful" src="assets/sponsors/byteful.svg" height="32">
+</picture>
+</a>
+
+<sub>**[Byteful](https://go.wigolo.app/byteful?ref=readme)** supplies ethical residential, mobile, ISP, and datacenter proxies, plus scraping and AI automation tools. Use code WIGOLO10: 10% off residential proxies.</sub>
+
+</div>
+
+**wigolo is free for everyone.** If you or your company would like to help keep it maintained, there's room for more sponsors — reach out at **[ktowhid20@gmail.com](mailto:ktowhid20@gmail.com)**, or see [what sponsorship includes](https://wigolo.app/sponsors/) and the terms in [SPONSORS.md](SPONSORS.md). A one-off via [Buy Me a Coffee](https://buymeacoffee.com/knockoutez) is welcome too.
 
 ## Contributing
 
@@ -404,12 +498,14 @@ Bug reports, feature requests, and PRs are all welcome; see **[CONTRIBUTING.md](
 
 ## License
 
-**[GNU AGPL-3.0-only](LICENSE).** Free to use, modify, and self-host, including inside a company. The one obligation: if you run a **modified** version as a network service, you must publish your modified source under the same license. That keeps wigolo open while preventing a closed, hosted fork. See **[SECURITY.md](SECURITY.md)** to report a vulnerability and **[TRADEMARK.md](TRADEMARK.md)** for use of the name. For commercial-licensing questions, reach out.
+Free and open source under the **[GNU AGPL-3.0](LICENSE)**, and it'll stay that way. If you're a company, or you're making money with wigolo, please take a commercial license or sponsor the project. That's what keeps it maintained. See **[LICENSING.md](LICENSING.md)**.
+
+See **[SECURITY.md](SECURITY.md)** to report a vulnerability and **[TRADEMARK.md](TRADEMARK.md)** for use of the name.
 
 <div align="center">
 <br>
 
-wigolo is free and actively maintained, and it's meant to stay that way.
+wigolo is open source, free, and actively maintained.
 If it saves you a metered search bill, a ⭐, a sharp issue, or a **[☕ coffee](https://buymeacoffee.com/knockoutez)** helps keep it sustainable.
 
 <sub>Built and maintained by <a href="https://github.com/KnockOutEZ">@KnockOutEZ</a> · <a href="mailto:ktowhid20@gmail.com">ktowhid20@gmail.com</a> · <a href="https://x.com/yourtowhid">X</a> · <a href="https://www.linkedin.com/in/yourtowhid/">LinkedIn</a></sub>

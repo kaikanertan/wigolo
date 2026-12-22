@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { getDatabase } from './db.js';
 import { getConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { normaliseEngineList } from '../util/engine-list.js';
 import type { RawFetchResult, ExtractionResult, CachedContent, SearchResultItem, CacheStats, ContentCompleteness } from '../types.js';
 
 const log = createLogger('cache');
@@ -353,6 +354,14 @@ export interface SearchCacheFilters {
   exact_match?: boolean | null;
   search_depth?: string | null;
   reranker?: string | null;
+  search_engines?: string[] | null;
+  /** Execution mode. Only the legacy backend sets it; unset keys stay unchanged. */
+  mode?: string | null;
+  /** Limits that shape stored page text. Set only by calls that read pages;
+   *  unset keys stay unchanged. */
+  content_max_chars?: number | null;
+  max_content_chars?: number | null;
+  max_total_chars?: number | null;
 }
 
 function normaliseDomainList(list?: string[] | null): string[] | null {
@@ -361,6 +370,10 @@ function normaliseDomainList(list?: string[] | null): string[] | null {
   if (lower.length === 0) return null;
   return [...new Set(lower)].sort();
 }
+
+// Shared with the orchestrator's allowlist gates (src/util/engine-list.ts)
+// so the cache-key fingerprint and dispatch matching can never drift apart.
+export { normaliseEngineList } from '../util/engine-list.js';
 
 function hasAnyFilter(filters?: SearchCacheFilters): boolean {
   if (!filters) return false;
@@ -375,7 +388,12 @@ function hasAnyFilter(filters?: SearchCacheFilters): boolean {
     filters.time_range != null ||
     filters.exact_match != null ||
     filters.search_depth != null ||
-    filters.reranker != null
+    filters.reranker != null ||
+    normaliseEngineList(filters.search_engines) != null ||
+    filters.mode != null ||
+    filters.content_max_chars != null ||
+    filters.max_content_chars != null ||
+    filters.max_total_chars != null
   );
 }
 
@@ -400,6 +418,11 @@ export function buildSearchCacheKey(
     exact_match: filters!.exact_match ?? null,
     search_depth: filters!.search_depth ?? null,
     reranker: filters!.reranker ?? null,
+    search_engines: normaliseEngineList(filters!.search_engines),
+    ...(filters!.mode != null ? { mode: filters!.mode } : {}),
+    ...(filters!.content_max_chars != null ? { content_max_chars: filters!.content_max_chars } : {}),
+    ...(filters!.max_content_chars != null ? { max_content_chars: filters!.max_content_chars } : {}),
+    ...(filters!.max_total_chars != null ? { max_total_chars: filters!.max_total_chars } : {}),
   };
   return `${query} ${JSON.stringify(fingerprint)}`;
 }

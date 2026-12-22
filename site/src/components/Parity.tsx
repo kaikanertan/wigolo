@@ -1,5 +1,6 @@
 import Reveal from "./Reveal";
-import { asset } from "@/lib/site";
+import { asset, BASE_PATH } from "@/lib/site";
+import { ALTERNATIVES } from "@/content/alternatives";
 import styles from "./Parity.module.css";
 
 type Cell = boolean | string;
@@ -94,8 +95,8 @@ export default function Parity() {
             </tbody>
           </table>
           <p className={styles.foot}>
-            Feature standing as of July 2026 — check each vendor&apos;s docs
-            for current state. One cold query, four tools, judged on the
+            Checked against each vendor&apos;s public docs and pricing
+            pages on 29 November 2026 — check them for current state. One cold query, four tools, judged on the
             evidence alone —{" "}
             <a
               href="https://github.com/KnockOutEZ/wigolo#benchmark"
@@ -105,11 +106,23 @@ export default function Parity() {
             >
               watch the full run
             </a>
+            . Compare in detail:{" "}
+            {ALTERNATIVES.map((a, i) => (
+              <span key={a.slug}>
+                {i > 0 && " · "}
+                <a href={`${BASE_PATH}/alternatives/${a.slug}/`} style={{ textDecoration: "underline" }}>
+                  vs {a.name}
+                </a>
+              </span>
+            ))}
             .
           </p>
           <img
             className={styles.meter}
             src={asset("/promo/meter.svg")}
+            width={880}
+            height={380}
+            decoding="async"
             alt="The meter: a metered cloud API's cost climbs with every query while wigolo stays flat at zero dollars — illustrative pricing"
             loading="lazy"
           />

@@ -1,12 +1,14 @@
 # Getting started
 
-From zero to your agent searching the web in about five minutes. You need Node.js 20 or newer.
+From zero to your agent searching the web in about five minutes. You need Node.js 22 or newer.
 
 ## 1. Initialize
 
 ```bash
 npx wigolo init
 ```
+
+On Linux x64, if the install stops with `Failed to download the binaries: 404`, apply the one-line setting in [installation](./installation.md#linux-x64-failed-to-download-the-binaries-404) first.
 
 `init` is unattended by default — no prompts, safe in scripts and CI. It performs a complete setup: downloads the browser engine and the on-device ranking and embedding models, verifies each component, and prints a per-component report so failures surface loudly instead of hiding until first use. A degraded component doesn't abort setup — it's named in the report, init still exits 0 (agents wired, config persisted), and the component lazy-retries on first use. A non-zero exit is reserved for hard failures like a failed requested agent registration.
 
@@ -27,7 +29,7 @@ Useful variants:
 
 ## 2. First search — through your agent
 
-If you wired an agent, just ask it something that needs the web. The agent now has ten wigolo tools (`search`, `fetch`, `crawl`, `cache`, `extract`, `find_similar`, `research`, `agent`, `diff`, `watch`) and instructions on when to reach for each.
+If you wired an agent, just ask it something that needs the web. The agent now has four wigolo tools (`search`, `fetch`, `crawl`, `extract`) and instructions on when to reach for each. Six more (`cache`, `find_similar`, `research`, `agent`, `diff`, `watch`) are off on MCP by default; set `WIGOLO_TOOLS=all` to list them too ([details](./tools.md)).
 
 ## 3. First search — from the terminal
 

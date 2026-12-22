@@ -41,7 +41,7 @@ vi.mock('../../src/providers/rerank-provider.js', () => ({
 // Config mock: force reranker to 'onnx' so the fold gate fires in a clean test
 // environment regardless of WIGOLO_RERANKER env var. The reranker-none test
 // overrides configReranker to 'none' for the duration of that single test.
-let configReranker: 'onnx' | 'none' | 'custom' = 'onnx';
+let configReranker: 'onnx' | 'remote' | 'none' | 'custom' = 'onnx';
 vi.mock('../../src/config.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/config.js')>();
   return {
@@ -81,13 +81,6 @@ function emptyEntry(name: string): EngineEntry {
   const engine: SearchEngine = { name, search: vi.fn(async () => []) };
   return { engine };
 }
-// A probe-only engine held out of the primary wave. Returning empty here means
-// the degraded-recovery wave fires (setting pool_degraded) without adding
-// results — isolating the single junk survivor for the mechanism fixture.
-function emptyProbe(name: string): EngineEntry {
-  const engine: SearchEngine = { name, search: vi.fn(async () => []) };
-  return { engine, quality: 'low', secondary: true, probeOnly: true };
-}
 
 beforeEach(() => {
   verticalState.general = []; verticalState.news = []; verticalState.code = [];
@@ -118,7 +111,6 @@ describe('rerank-fold — D4 junk-floor mechanism fixture (degraded single-junk 
       ]),
       emptyEntry('ddg'),
       emptyEntry('wikipedia'),
-      emptyProbe('mojeek'),
     ];
     rerankScores['driving school reservation lessons'] = 9;
 
@@ -146,7 +138,6 @@ describe('rerank-fold — D4 junk-floor mechanism fixture (degraded single-junk 
       ]),
       emptyEntry('ddg'),
       emptyEntry('wikipedia'),
-      emptyProbe('mojeek'),
     ];
     rerankScores['kubernetes ingress controller setup'] = 6;
 
@@ -159,6 +150,28 @@ describe('rerank-fold — D4 junk-floor mechanism fixture (degraded single-junk 
     if (!out.ok) return;
     expect(out.data.results.map((r) => r.url)).toContain('https://k8s.example/ingress');
     expect(out.data.engine_pool?.reasons ?? []).not.toContain('no_lexical_match');
+  });
+
+  it('deep: once the model rescored a collapsed pool, its scores decide the order', async () => {
+    verticalState.general = [
+      makeEntry('bing', [
+        makeResult('bing', 'https://k8s.example/ingress', 'kubernetes ingress controller setup', 'configure kubernetes ingress controller'),
+        makeResult('bing', 'https://k8s.example/networking', 'kubernetes networking guide', 'routing traffic into a cluster'),
+      ]),
+      emptyEntry('ddg'),
+      emptyEntry('wikipedia'),
+    ];
+    rerankScores['kubernetes ingress controller setup'] = -6;
+    rerankScores['kubernetes networking guide'] = 8;
+
+    const out = await new CoreSearchProvider().search(
+      { query: 'kubernetes ingress controller setup', search_depth: 'deep', include_content: false },
+      ctx,
+    );
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.data.engine_pool?.degraded).toBe(true);
+    expect(out.data.results[0]?.url).toBe('https://k8s.example/networking');
   });
 
   it('MUST-NOT-FIRE: a HEALTHY pool with a zero-lexical result does NOT empty', async () => {
@@ -189,12 +202,13 @@ describe('rerank-fold — D4 junk-floor mechanism fixture (degraded single-junk 
 });
 
 describe('rerank-fold wiring', () => {
-  it('balanced: cross-encoder demotes the content-irrelevant result below the relevant one', async () => {
+  it.each(['onnx', 'remote'] as const)('deep: %s reranker demotes the irrelevant result', async (mode) => {
+    configReranker = mode;
     rerankScores['OFFTOPIC uniqq'] = -5;
     rerankScores['ONTOPIC uniqq'] = 5;
     seedEngines();
     const provider = new CoreSearchProvider();
-    const out = await provider.search({ query: 'balanced rerank fold uniqq', include_content: false }, ctx);
+    const out = await provider.search({ query: 'deep rerank fold uniqq', search_depth: 'deep', include_content: false }, ctx);
     expect(out.ok).toBe(true);
     if (!out.ok) return;
     expect(out.data.results[0].url).toBe('https://on.example.com'); // fold flipped it to top
@@ -215,13 +229,27 @@ describe('rerank-fold wiring', () => {
     }
   });
 
-  it('reranker !== onnx: fold not applied even on balanced', async () => {
+  it('default depth: neutral fold ignores the configured model to avoid loading it', async () => {
+    rerankScores['OFFTOPIC uniqq'] = -5;
+    rerankScores['ONTOPIC uniqq'] = 5;
+    seedEngines();
+    const provider = new CoreSearchProvider();
+    const out = await provider.search({ query: 'default depth neutral fold uniqq', include_content: false }, ctx);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.data.results[0].url).toBe('https://off.example.com'); // fusion order kept
+    for (const r of out.data.results) {
+      expect(r.evidence_score?.components.cross_encoder).toBeUndefined();
+    }
+  });
+
+  it('reranker none: fold not applied even on deep', async () => {
     configReranker = 'none';
     rerankScores['OFFTOPIC uniqq'] = -5;
     rerankScores['ONTOPIC uniqq'] = 5;
     seedEngines();
     const provider = new CoreSearchProvider();
-    const out = await provider.search({ query: 'reranker none gate uniqq', include_content: false }, ctx);
+    const out = await provider.search({ query: 'reranker none gate uniqq', search_depth: 'deep', include_content: false }, ctx);
     expect(out.ok).toBe(true);
     if (!out.ok) return;
     expect(out.data.results[0].url).toBe('https://off.example.com'); // fold skipped

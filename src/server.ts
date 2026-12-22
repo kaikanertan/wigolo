@@ -8,7 +8,12 @@ import {
   CallToolRequestSchema,
   ListResourcesRequestSchema,
   ReadResourceRequestSchema,
+  type CallToolRequest,
+  type CallToolResult,
+  type ServerNotification,
+  type ServerRequest,
 } from '@modelcontextprotocol/sdk/types.js';
+import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import { SmartRouter, type HttpClient } from './fetch/router.js';
 import { MultiBrowserPool } from './fetch/browser-pool.js';
 import { closeDaemonBrowser } from './fetch/playwright-tier.js';
@@ -17,6 +22,7 @@ import { initDatabase, closeDatabase } from './cache/db.js';
 import { handleFetch } from './tools/fetch.js';
 import { handleSearch } from './tools/search.js';
 import { buildSearchContentBlocks } from './server/search-response.js';
+import { isSearchError } from './search/status.js';
 import { handleCrawl } from './tools/crawl.js';
 import { handleCache } from './tools/cache.js';
 import { handleExtract } from './tools/extract.js';
@@ -35,31 +41,26 @@ import { searxngConfigured, searxngBackendAvailable } from './searxng/enabled.js
 import { SearxngProcess } from './searxng/process.js';
 import { DockerSearxng } from './searxng/docker.js';
 import { BackendStatus } from './server/backend-status.js';
-import { maybeEagerWarmup, warmEngines } from './server/warmup-on-start.js';
+import { maybeEagerWarmup, stopEngineWarm, warmEngines } from './server/warmup-on-start.js';
+import { sweepStaleProfilesOnce } from './fetch/browser-reaper.js';
 import { getEmbeddingService, resetEmbeddingService } from './embedding/embed.js';
 import { getConfig } from './config.js';
 import { createLogger } from './logger.js';
 import {
-  WIGOLO_INSTRUCTIONS,
+  buildInstructions,
   WIGOLO_INSTRUCTIONS_FULL,
   WIGOLO_DOCS_URI,
   TOOL_DESCRIPTIONS,
+  type ToolName,
 } from './instructions.js';
-import {
-  FETCH_TOOL_SCHEMA,
-  SEARCH_TOOL_SCHEMA,
-  CRAWL_TOOL_SCHEMA,
-  CACHE_TOOL_SCHEMA,
-  EXTRACT_TOOL_SCHEMA,
-  FIND_SIMILAR_TOOL_SCHEMA,
-  RESEARCH_TOOL_SCHEMA,
-  AGENT_TOOL_SCHEMA,
-  DIFF_TOOL_SCHEMA,
-  WATCH_TOOL_SCHEMA,
-} from './server/tool-schemas.js';
+import { hiddenToolMessage, isKnownTool, resolveMcpTools } from './server/tool-surface.js';
+import { mcpInputSchema } from './server/tool-schemas.js';
 import { loadPlugins } from './plugins/loader.js';
 import { PluginRegistry } from './plugins/registry.js';
+import { setPluginSearchEngines } from './search/core/plugin-engines.js';
 import { registerExtractor } from './extraction/pipeline.js';
+import { createDrainShutdown } from './util/native-exit.js';
+import { isShuttingDown, trackInFlight } from './util/shutdown.js';
 import type { FetchInput, SearchInput, SearchEngine, CrawlInput, CacheInput, ExtractInput, FindSimilarInput, ResearchInput, AgentInput, ProgressCallback, WatchJobInput } from './types.js';
 
 const log = createLogger('server');
@@ -93,6 +94,8 @@ export async function initSubsystems(): Promise<Subsystems> {
 
   mkdirSync(config.dataDir, { recursive: true });
   initDatabase(join(config.dataDir, 'wigolo.db'));
+  // Browser profiles a crashed run left behind; never blocks start.
+  void sweepStaleProfilesOnce();
 
   // Initialize embedding service: provisions the vector store, runs the
   // legacy-embedding migration, and surfaces sqlite-vec failures. It does NOT
@@ -133,6 +136,7 @@ export async function initSubsystems(): Promise<Subsystems> {
       pluginRegistry.registerSearchEngine(eng, eng.name);
       searchEngines.push(eng);
     }
+    setPluginSearchEngines(pluginResult.searchEngines);
     if (pluginResult.errors.length > 0) {
       log.warn('some plugins failed to load', {
         errors: pluginResult.errors.map(e => `${e.pluginName}: ${e.message}`),
@@ -253,10 +257,13 @@ export async function initSubsystems(): Promise<Subsystems> {
   async function shutdown(): Promise<void> {
     log.info('Shutting down');
     if (searxngBootstrap) {
+      let bootstrapWait: NodeJS.Timeout | undefined;
       await Promise.race([
         searxngBootstrap.catch(() => {}),
-        new Promise<void>((r) => setTimeout(r, 2000)),
+        new Promise<void>((r) => { bootstrapWait = setTimeout(r, 2000); }),
       ]);
+      // A live timer would hold the event loop open after shutdown.
+      clearTimeout(bootstrapWait);
     }
     if (searxngProcess) await searxngProcess.stop();
     if (dockerSearxng) await dockerSearxng.stop();
@@ -280,14 +287,20 @@ export async function initSubsystems(): Promise<Subsystems> {
   };
 }
 
-export function createMcpServer(subsystems: Subsystems): Server {
+export interface McpServerOptions {
+  /** Tools to list and accept; defaults to the `WIGOLO_TOOLS` setting. */
+  tools?: ReadonlySet<ToolName>;
+}
+
+export function createMcpServer(subsystems: Subsystems, options: McpServerOptions = {}): Server {
   const { searchEngines, router, backendStatus } = subsystems;
+  const enabledTools = options.tools ?? resolveMcpTools(getConfig().mcpTools);
 
   const server = new Server(
     { name: 'wigolo', version: SERVER_VERSION },
     {
       capabilities: { tools: {}, resources: {} },
-      instructions: WIGOLO_INSTRUCTIONS,
+      instructions: buildInstructions(enabledTools),
     },
   );
 
@@ -317,63 +330,176 @@ export function createMcpServer(subsystems: Subsystems): Server {
     };
   });
 
+  // Capability hints per MCP `tools/list`. Hosts use these to decide whether a
+  // call needs a permission prompt, so each one describes the WIDEST behaviour
+  // its tool can reach, not the common case.
+  //
+  // Read-only tools still populate the local content cache. That store is an
+  // implementation detail rather than caller-visible state, which is why they
+  // stay `readOnlyHint: true` while `cache` — the tool that exposes the store
+  // directly — does not.
+  //
+  // `idempotentHint` is inert wherever `readOnlyHint` is true (spec: "meaningful
+  // only when readOnlyHint == false"), so those tools carry `true` for
+  // consistency rather than as a claim about output stability.
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       {
         name: 'fetch',
         description: TOOL_DESCRIPTIONS.fetch,
-        inputSchema: FETCH_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('fetch'),
+        // Not read-only: `actions` accepts `click` and `type`, which run as live
+        // Playwright interactions on the target page (tool-schemas.ts), so a
+        // caller can submit a form or trigger navigation. The hints cover the
+        // widest reachable behaviour, and a click on an arbitrary page can
+        // destroy remote state, so `destructiveHint` is true even though the
+        // no-actions path — the common one — only reads.
+        annotations: {
+          title: 'Fetch a page',
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
       },
       {
         name: 'search',
         description: TOOL_DESCRIPTIONS.search,
-        inputSchema: SEARCH_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('search'),
+        annotations: {
+          title: 'Web search',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'crawl',
         description: TOOL_DESCRIPTIONS.crawl,
-        inputSchema: CRAWL_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('crawl'),
+        annotations: {
+          title: 'Crawl a site',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'cache',
         description: TOOL_DESCRIPTIONS.cache,
-        inputSchema: CACHE_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('cache'),
+        // `clear` deletes rows; `check_changes` re-fetches every matching URL
+        // over the network, so this is not a closed-world tool either.
+        annotations: {
+          title: 'Search or clear the local cache',
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
       },
       {
         name: 'extract',
         description: TOOL_DESCRIPTIONS.extract,
-        inputSchema: EXTRACT_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('extract'),
+        annotations: {
+          title: 'Extract structured data',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'find_similar',
         description: TOOL_DESCRIPTIONS.find_similar,
-        inputSchema: FIND_SIMILAR_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('find_similar'),
+        annotations: {
+          title: 'Find similar pages',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'research',
         description: TOOL_DESCRIPTIONS.research,
-        inputSchema: RESEARCH_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('research'),
+        annotations: {
+          title: 'Deep research',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'agent',
         description: TOOL_DESCRIPTIONS.agent,
-        inputSchema: AGENT_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('agent'),
+        annotations: {
+          title: 'Autonomous data gathering',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       {
         name: 'diff',
         description: TOOL_DESCRIPTIONS.diff,
-        inputSchema: DIFF_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('diff'),
+        annotations: {
+          title: 'Diff two versions',
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
       },
       {
         name: 'watch',
         description: TOOL_DESCRIPTIONS.watch,
-        inputSchema: WATCH_TOOL_SCHEMA,
+        inputSchema: mcpInputSchema('watch'),
+        // `create`/`delete`/`pause`/`resume` mutate the persistent job store.
+        annotations: {
+          title: 'Watch a URL for changes',
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
       },
-    ],
+    ].filter((t) => isKnownTool(t.name) && enabledTools.has(t.name)),
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+  // A stop in progress refuses new calls; calls already running are tracked so
+  // the shutdown can wait for them to settle before closing the database.
+  server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
+    if (isShuttingDown()) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'server is shutting down' }) }],
+        isError: true,
+      };
+    }
+    return trackInFlight(callTool(request, extra));
+  });
+
+  async function callTool(
+    request: CallToolRequest,
+    extra: RequestHandlerExtra<ServerRequest, ServerNotification>,
+  ): Promise<CallToolResult> {
     const { name, arguments: args } = request.params;
+
+    if (isKnownTool(name) && !enabledTools.has(name)) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'tool_disabled', error_reason: hiddenToolMessage(name) }, null, 2) }],
+        isError: true,
+      };
+    }
 
     // Lazy-execution hook for the `watch` tool. Every non-watch tool call
     // gives us a chance to run overdue watch jobs in the background. This
@@ -437,7 +563,7 @@ export function createMcpServer(subsystems: Subsystems): Server {
       const blocks = buildSearchContentBlocks(input, r.data);
       return {
         content: blocks,
-        isError: !!r.data.error,
+        isError: isSearchError(r.data),
       };
     }
 
@@ -508,7 +634,7 @@ export function createMcpServer(subsystems: Subsystems): Server {
     if (name === 'agent') {
       const input = (args ?? {}) as unknown as AgentInput;
       const samplingServer = server as unknown as SamplingCapableServer;
-      const r = await handleAgent(input, searchEngines, router, backendStatus, samplingServer);
+      const r = await handleAgent(input, searchEngines, router, backendStatus, samplingServer, onProgress);
       if (!r.ok) {
         return {
           content: [{ type: 'text', text: JSON.stringify({ error: r.error, error_reason: r.error_reason, stage: r.stage, ...(r.hint ? { hint: r.hint } : {}) }, null, 2) }],
@@ -545,14 +671,14 @@ export function createMcpServer(subsystems: Subsystems): Server {
       content: [{ type: 'text', text: `Unknown tool: ${name}` }],
       isError: true,
     };
-  });
+  }
 
   return server;
 }
 
-export async function startServer(): Promise<void> {
+export async function startServer(options: McpServerOptions = {}): Promise<void> {
   const subs = await initSubsystems();
-  const server = createMcpServer(subs);
+  const server = createMcpServer(subs, options);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -565,11 +691,11 @@ export async function startServer(): Promise<void> {
     log.warn('search engine bootstrap failed', { error: String(err) });
   });
 
-  const shutdown = async () => {
+  const shutdown = createDrainShutdown(async () => {
+    stopEngineWarm();
     await subs.shutdown();
     await server.close();
-    process.exit(0);
-  };
+  });
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

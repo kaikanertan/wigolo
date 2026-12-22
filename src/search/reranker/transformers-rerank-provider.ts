@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { rerankCacheDir, RERANK_MODEL_ID } from '../../providers/rerank-cache.js';
 import {
   AutoTokenizer,
   AutoModelForSequenceClassification,
@@ -11,6 +11,8 @@ import type {
 } from '../../providers/rerank-provider.js';
 import { createLogger } from '../../logger.js';
 import { getConfig } from '../../config.js';
+import { withDownloadLimit } from '../../fetch/body-flow.js';
+import { markNativeSessionCreated } from '../../util/native-exit.js';
 
 const log = createLogger('reranker');
 
@@ -25,6 +27,11 @@ const log = createLogger('reranker');
 // score with no further transform.
 type Tokenizer = Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>>;
 type Model = Awaited<ReturnType<typeof AutoModelForSequenceClassification.from_pretrained>>;
+
+// Pairs per model forward pass. Peak memory grows with this (measured on a
+// 977-passage page: 8 -> 0.63 GB, 32 -> 0.95 GB, all at once -> killed past
+// 3.8 GB) while throughput stays flat, so the batch is kept small.
+export const RERANK_BATCH_SIZE = 8;
 
 interface LogitsTensor {
   data: ArrayLike<number>;
@@ -53,9 +60,16 @@ export class TransformersRerankProvider implements RerankProvider {
   private model: Model | null = null;
   private loadPromise: Promise<{ tokenizer: Tokenizer; model: Model }> | null = null;
   readonly modelId: string;
+  /** Token cap per (query, document) pair, from `rerankerMaxLength`. */
+  private readonly maxLength: number;
+  /** Load only from the local cache: a missing file fails instead of downloading. */
+  private readonly localOnly: boolean;
 
-  constructor() {
-    this.modelId = 'Xenova/ms-marco-MiniLM-L-6-v2';
+  constructor(opts: { localOnly?: boolean } = {}) {
+    this.modelId = RERANK_MODEL_ID;
+    this.localOnly = opts.localOnly === true;
+    // A fractional value from settings would make the tokenizer throw.
+    this.maxLength = Math.floor(Number(getConfig().rerankerMaxLength));
   }
 
   async warmup(): Promise<void> {
@@ -69,15 +83,19 @@ export class TransformersRerankProvider implements RerankProvider {
     if (this.loadPromise) return this.loadPromise;
 
     log.info('Loading rerank model', { modelId: this.modelId });
-    const cacheDir = join(getConfig().dataDir, 'transformers');
+    const cacheDir = rerankCacheDir(getConfig().dataDir);
     // Direct the library at a writable cache under the wigolo data dir so
     // models don't end up in a user home cache the daemon can't manage.
     env.cacheDir = cacheDir;
 
-    this.loadPromise = Promise.all([
-      AutoTokenizer.from_pretrained(this.modelId),
-      AutoModelForSequenceClassification.from_pretrained(this.modelId),
-    ])
+    this.loadPromise = withDownloadLimit(() => Promise.all([
+      AutoTokenizer.from_pretrained(this.modelId, { local_files_only: this.localOnly }),
+      // The session exists once the model resolves, even if the tokenizer fails.
+      AutoModelForSequenceClassification.from_pretrained(this.modelId, { local_files_only: this.localOnly }).then((model) => {
+        markNativeSessionCreated();
+        return model;
+      }),
+    ]))
       .then(([tokenizer, model]) => {
         this.tokenizer = tokenizer;
         this.model = model;
@@ -100,15 +118,36 @@ export class TransformersRerankProvider implements RerankProvider {
 
     const { tokenizer, model } = await this.load();
 
-    // Build batch: query repeated against each document.
-    const queries = candidates.map(() => query);
-    const docs = candidates.map((c) => c.text);
+    // Each pair is scored independently, so slicing the forward pass does not
+    // change any score; it caps model memory at one batch instead of the
+    // whole candidate list (a long page yields 1,000+ passages).
+    const scored: RerankResult[] = [];
+    for (let start = 0; start < candidates.length; start += RERANK_BATCH_SIZE) {
+      const batch = candidates.slice(start, start + RERANK_BATCH_SIZE);
+      const scores = await this.scoreBatch(tokenizer, model, query, batch.map((c) => c.text));
+      batch.forEach((c, i) => scored.push({ id: c.id, score: scores[i] }));
+    }
 
-    const inputs = tokenizer(queries, {
-      text_pair: docs,
-      padding: true,
-      truncation: true,
-    });
+    return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+  }
+
+  private async scoreBatch(
+    tokenizer: Tokenizer,
+    model: Model,
+    query: string,
+    docs: string[],
+  ): Promise<number[]> {
+    const queries = docs.map(() => query);
+
+    // Without `max_length` the tokenizer pads to the longest pair and truncates
+    // at the model's own limit (512). With `max_length` it pads every pair to
+    // that length, so the cap is applied only when the longest pair exceeds it.
+    const base = { text_pair: docs, padding: true, truncation: true };
+    let inputs = tokenizer(queries, base);
+    const longest = Number(inputs?.input_ids?.dims?.[1]);
+    if (this.maxLength > 0 && longest > this.maxLength) {
+      inputs = tokenizer(queries, { ...base, max_length: this.maxLength });
+    }
 
     const outputs = (await model(inputs)) as { logits: LogitsTensor };
     const logits = outputs.logits;
@@ -117,13 +156,7 @@ export class TransformersRerankProvider implements RerankProvider {
     // value as the relevance score.
     const stride = logits.dims.length >= 2 ? logits.dims[1] : 1;
     const data = logits.data;
-
-    const scored: RerankResult[] = candidates.map((c, i) => ({
-      id: c.id,
-      score: Number(data[i * stride]),
-    }));
-
-    return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+    return docs.map((_, i) => Number(data[i * stride]));
   }
 
   // Release the underlying ONNX session before process exit. Without this,

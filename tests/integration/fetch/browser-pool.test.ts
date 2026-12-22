@@ -1,8 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { ownBrowserProcesses, requireBrowser } from '../browser-process.js';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { resetConfig } from '../../../src/config.js';
 import { BrowserPool } from '../../../src/fetch/browser-pool.js';
+
+ownBrowserProcesses();
 
 function startServer(handler: http.RequestListener): Promise<http.Server> {
   return new Promise((resolve) => {
@@ -29,12 +35,15 @@ describe('BrowserPool', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
     if (pool) {
       await pool.shutdown();
     }
   });
 
   describe('acquire()', () => {
+    beforeEach(requireBrowser);
     it('returns a browser context', async () => {
       process.env.MAX_BROWSERS = '3';
       resetConfig();
@@ -63,6 +72,7 @@ describe('BrowserPool', () => {
   });
 
   describe('release()', () => {
+    beforeEach(requireBrowser);
     it('returns context to pool for reuse', async () => {
       process.env.MAX_BROWSERS = '3';
       resetConfig();
@@ -78,6 +88,7 @@ describe('BrowserPool', () => {
   });
 
   describe('MAX_BROWSERS limit', () => {
+    beforeEach(requireBrowser);
     it('queues 3rd acquire when max=2 until one is released', async () => {
       process.env.MAX_BROWSERS = '2';
       resetConfig();
@@ -86,20 +97,20 @@ describe('BrowserPool', () => {
       const ctx1 = await pool.acquire();
       const ctx2 = await pool.acquire();
 
-      let resolved = false;
-      const pending = pool.acquire().then((ctx) => {
-        resolved = true;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const resolved = vi.fn();
+      const pending = pool.acquire().then(ctx => {
+        resolved(ctx);
         return ctx;
       });
-
-      // Give the pending acquire a short window — it should NOT resolve yet
-      await new Promise<void>((r) => setTimeout(r, 200));
-      expect(resolved).toBe(false);
-
-      // Release one — now the pending should resolve
+      await vi.advanceTimersByTimeAsync(200);
+      vi.useRealTimers();
+      expect(resolved).not.toHaveBeenCalled();
+      // The third request must already be queued before we free a slot.
+      expect(pool['pools'].get('chromium')!.waitQueue).toHaveLength(1);
       pool.release(ctx1);
       const ctx3 = await pending;
-      expect(resolved).toBe(true);
+      expect(resolved).toHaveBeenCalledTimes(1);
       expect(ctx3).toBe(ctx1);
 
       pool.release(ctx2);
@@ -108,24 +119,29 @@ describe('BrowserPool', () => {
   });
 
   describe('idle timeout', () => {
+    beforeEach(requireBrowser);
     it('closes idle context after timeout elapses', async () => {
       process.env.MAX_BROWSERS = '3';
-      process.env.BROWSER_IDLE_TIMEOUT = '100';
+      vi.stubEnv('BROWSER_IDLE_TIMEOUT', '100');
       resetConfig();
       pool = new BrowserPool();
 
       const ctx = await pool.acquire();
+      const closed = ctx.waitForEvent('close');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       pool.release(ctx);
-
-      // Wait for idle timeout to fire
-      await new Promise<void>((r) => setTimeout(r, 300));
-
-      // After idle timeout the context should be closed — isClosed() returns true
+      vi.advanceTimersByTime(99);
+      expect(pool.getStats()[0].pooledCount).toBe(1);
+      vi.advanceTimersByTime(1);
+      vi.useRealTimers();
+      await closed;
       expect(ctx.browser()).toBeDefined();
+      expect(pool.getStats()[0]).toMatchObject({ activeCount: 0, pooledCount: 0 });
     }, 30000);
   });
 
   describe('fetchWithBrowser()', () => {
+    beforeEach(requireBrowser);
     let server: http.Server;
 
     afterEach(async () => {
@@ -170,9 +186,41 @@ describe('BrowserPool', () => {
       expect(result.contentType).toContain('text/html');
       expect(result.headers).toBeDefined();
     }, 30000);
+
+    it('sends the storage state cookies, and only on that fetch (#526)', async () => {
+      process.env.MAX_BROWSERS = '3';
+      resetConfig();
+
+      server = await startServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<html><body><p id="cookie">cookie=[${req.headers.cookie ?? ''}]</p></body></html>`);
+      });
+      const dir = mkdtempSync(join(tmpdir(), 'wigolo-auth-'));
+      const statePath = join(dir, 'state.json');
+      writeFileSync(statePath, JSON.stringify({
+        cookies: [{
+          name: 'session', value: 'abc123', domain: '127.0.0.1', path: '/',
+          expires: -1, httpOnly: true, secure: false, sameSite: 'Lax',
+        }],
+        origins: [],
+      }));
+
+      try {
+        pool = new BrowserPool();
+        const url = `http://127.0.0.1:${getPort(server)}/`;
+        const authed = await pool.fetchWithBrowser(url, { storageStatePath: statePath });
+        expect(authed.html).toContain('cookie=[session=abc123]');
+
+        const anonymous = await pool.fetchWithBrowser(url);
+        expect(anonymous.html).toContain('cookie=[]');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30000);
   });
 
   describe('shutdown()', () => {
+    beforeEach(requireBrowser);
     it('closes all contexts and the browser', async () => {
       process.env.MAX_BROWSERS = '3';
       resetConfig();
@@ -182,15 +230,10 @@ describe('BrowserPool', () => {
       const ctx2 = await pool.acquire();
       pool.release(ctx1);
 
+      const closed = [ctx1.waitForEvent('close'), ctx2.waitForEvent('close')];
       await pool.shutdown();
-
-      // After shutdown, contexts should be closed
-      // We create a new pool reference so afterEach doesn't double-shutdown
-      const shutdownPool = pool;
-      pool = null as unknown as BrowserPool;
-
-      // Verify shutdown completed without error
-      expect(shutdownPool).toBeDefined();
+      await Promise.all(closed);
+      expect(ctx1.browser()?.isConnected()).toBe(false);
     }, 30000);
 
     it('is safe to call multiple times', async () => {
@@ -213,7 +256,8 @@ describe('BrowserPool', () => {
       expect(pool).toBeDefined();
     });
 
-    it('defaults to chromium when no browserType specified', async () => {
+    it('defaults to chromium when no browserType specified', async test => {
+      requireBrowser(test);
       pool = new BrowserPool();
       const ctx = await pool.acquire();
       expect(ctx).toBeDefined();
@@ -245,7 +289,8 @@ describe('BrowserPool', () => {
       expect(pool).toBeDefined();
     });
 
-    it('launches chromium browser and fetches page (default type)', async () => {
+    it('launches chromium browser and fetches page (default type)', async test => {
+      requireBrowser(test);
       process.env.MAX_BROWSERS = '3';
       process.env.PLAYWRIGHT_NAV_TIMEOUT_MS = '10000';
       process.env.PLAYWRIGHT_LOAD_TIMEOUT_MS = '15000';
@@ -266,7 +311,8 @@ describe('BrowserPool', () => {
       await closeServer(testServer);
     }, 30000);
 
-    it('pool acquire/release cycle works with explicit chromium type', async () => {
+    it('pool acquire/release cycle works with explicit chromium type', async test => {
+      requireBrowser(test);
       process.env.MAX_BROWSERS = '2';
       resetConfig();
 
@@ -278,7 +324,8 @@ describe('BrowserPool', () => {
       pool.release(ctx2);
     }, 30000);
 
-    it('shutdown works regardless of browser type', async () => {
+    it('shutdown works regardless of browser type', async test => {
+      requireBrowser(test);
       pool = new BrowserPool({ browserType: 'chromium' });
       const ctx = await pool.acquire();
       pool.release(ctx);

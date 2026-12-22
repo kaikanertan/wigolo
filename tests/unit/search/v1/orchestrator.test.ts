@@ -84,7 +84,7 @@ function makeMockEngine(cfg: MockEngineConfig): {
   spy: ReturnType<typeof vi.fn>;
 } {
   const spy = vi.fn(
-    async (_q: string, _opts?: SearchEngineOptions): Promise<RawSearchResult[]> => {
+    async (q: string, _opts?: SearchEngineOptions): Promise<RawSearchResult[]> => {
       if (cfg.shouldSkip) {
         const err = new Error(`breaker open for engine ${cfg.name}`);
         err.name = 'BreakerOpenError';
@@ -93,7 +93,9 @@ function makeMockEngine(cfg: MockEngineConfig): {
       if (cfg.shouldFail) {
         throw new Error(cfg.failError ?? 'engine failed');
       }
-      return cfg.results ?? [];
+      // A real engine's hits carry the query in their titles; the off-query set
+      // check would otherwise (correctly) drop these synthetic placeholder sets.
+      return (cfg.results ?? []).map((r) => ({ ...r, title: `${r.title} ${q}`, snippet: `${r.snippet} ${q}` }));
     },
   );
   return {
@@ -103,7 +105,7 @@ function makeMockEngine(cfg: MockEngineConfig): {
 }
 
 function makeEntry(
-  cfg: MockEngineConfig & { weight?: number; supportsDateFilter?: boolean },
+  cfg: MockEngineConfig & { weight?: number; supportsDateFilter?: boolean; optIn?: boolean },
 ): { entry: EngineEntry; spy: ReturnType<typeof vi.fn> } {
   const { engine, spy } = makeMockEngine(cfg);
   return {
@@ -111,6 +113,7 @@ function makeEntry(
       engine,
       weight: cfg.weight,
       supportsDateFilter: cfg.supportsDateFilter,
+      optIn: cfg.optIn,
     },
     spy,
   };
@@ -736,23 +739,20 @@ describe('runV1Search — degraded paths', () => {
     expect(out.enginesUsed).toEqual(['ok']);
   });
 
-  it('reports skipped engines (breaker tripped) in outcomes but not enginesUsed', async () => {
-    // Use the real breaker wrapper with threshold=1 to deterministically
-    // trip and then return a skipped outcome on the next dispatch.
+  it('reports skipped engines (resting) in outcomes but not enginesUsed', async () => {
+    // Use the real wrapper: a challenge rests the engine at once, so the next
+    // dispatch is a skipped outcome.
     const { wrapWithRetryAndBreaker, _resetBreakersForTest } = await import(
       '../../../../src/search/core/engine-base.js'
     );
     _resetBreakersForTest();
 
     const flakySpy = vi.fn(async () => {
-      throw new Error('boom');
+      throw new Error('flaky returned captcha challenge');
     });
-    const flaky = wrapWithRetryAndBreaker(
-      { name: 'flaky', search: flakySpy },
-      { failureThreshold: 1, cooldownMs: 60_000 },
-    );
+    const flaky = wrapWithRetryAndBreaker({ name: 'flaky', search: flakySpy });
 
-    // First call trips the breaker.
+    // First call is challenged and starts a rest.
     verticalState.general = [{ engine: flaky }];
     const first = await runV1Search({ query: 'general query' });
     expect(first.enginesUsed).toEqual([]);
@@ -772,6 +772,7 @@ describe('runV1Search — degraded paths', () => {
     const flakyOutcome = out.outcomes.find((o) => o.engine === 'flaky');
     expect(flakyOutcome?.ok).toBe(false);
     expect(flakyOutcome?.skipped).toBe(true);
+    expect(flakyOutcome?.restReason).toBe('challenge');
 
     _resetBreakersForTest();
   });
@@ -890,8 +891,8 @@ describe('runV1Search — output shape & misc', () => {
     const out = await runV1Search({ query: 'general query' });
     const urls = out.results.map((r) => r.url);
     expect(urls).toEqual(['https://same.test/1', 'https://other.test/2']);
-    // First occurrence wins.
-    expect(out.results[0].title).toBe('first');
+    // First occurrence wins (the mock engine appends the query to each title).
+    expect(out.results[0].title).toBe('first general query');
   });
 
   it('returns degraded=true when fusion yields zero results after filters', async () => {
@@ -963,6 +964,44 @@ describe('runV1Search — degraded fallback to general', () => {
     expect(out.degraded).toBe(true);
   });
 
+  it('WHY: keeps the vertical\'s failed engines in the outcomes so a rescued search is not reported healthy', async () => {
+    const codeBad = makeEntry({ name: 'github-code', shouldFail: true });
+    verticalState.code = [codeBad.entry];
+    const generalOk = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://example.com/hnsw')],
+    });
+    verticalState.general = [generalOk.entry];
+
+    const out = await runV1Search({ query: 'fix typescript HNSW tuning' });
+    expect(out.vertical).toBe('general');
+    expect(out.outcomes.map((o) => [o.engine, o.ok])).toEqual([['github-code', false], ['bing', true]]);
+  });
+
+  it('counts the kept vertical failures in a degraded fallback pool total', async () => {
+    verticalState.code = [makeEntry({ name: 'github-code', shouldFail: true }).entry];
+    verticalState.general = [
+      makeEntry({ name: 'bing', results: [makeResult('bing', 'https://example.com/hnsw')] }).entry,
+      makeEntry({ name: 'duckduckgo', results: [] }).entry,
+    ];
+
+    const out = await runV1Search({ query: 'fix typescript HNSW tuning' });
+    expect(out.outcomes).toHaveLength(3);
+    expect(out.pool_degraded?.total).toBe(3);
+  });
+
+  it('WHY: keeps a vertical engine that answered with nothing, so the status counts it as answering', async () => {
+    verticalState.code = [
+      makeEntry({ name: 'github-code', shouldFail: true }).entry,
+      makeEntry({ name: 'crates-io', results: [] }).entry,
+    ];
+    verticalState.general = [makeEntry({ name: 'bing', shouldFail: true }).entry];
+
+    const out = await runV1Search({ query: 'fix typescript HNSW tuning' });
+    expect(out.vertical).toBe('general');
+    expect(out.outcomes.map((o) => [o.engine, o.ok]).sort()).toEqual([['bing', false], ['crates-io', true], ['github-code', false]]);
+  });
+
   it('reports the fallback vertical (general) in the returned output', async () => {
     const codeBad = makeEntry({ name: 'github-code', shouldFail: true });
     verticalState.code = [codeBad.entry];
@@ -974,6 +1013,80 @@ describe('runV1Search — degraded fallback to general', () => {
 
     const out = await runV1Search({ query: 'fix python regex' });
     expect(out.vertical).toBe('general');
+  });
+
+  it('keeps a recognized engineFilter restricted after category fallback (no full general roster)', async () => {
+    // github-code exists ONLY in the code roster. The filter selects it, it
+    // returns zero results, so the vertical degrades. The general fallback
+    // must NOT treat the recognized filter as unmatched and restore the full
+    // general roster — no unselected general engine may run.
+    const codeOnly = makeEntry({ name: 'github-code', results: [] });
+    verticalState.code = [codeOnly.entry];
+
+    const { entry: bingEntry, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    verticalState.general = [bingEntry];
+
+    const out = await runV1Search({
+      query: 'fix typescript error',
+      engineFilter: ['github-code'],
+    });
+    expect(codeOnly.spy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(out.vertical).toBe('code');
+    expect(out.degraded).toBe(true);
+    expect(out.results).toEqual([]);
+  });
+
+  it('still falls back to the full general roster when the filter matches no configured engine (typo)', async () => {
+    // Unrecognized filter = caller typo: the pre-existing full-roster
+    // fallback semantics must survive the recognized-filter guard.
+    const codeEmpty = makeEntry({ name: 'github-code', results: [] });
+    verticalState.code = [codeEmpty.entry];
+
+    const { entry: bingEntry, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/y')],
+    });
+    verticalState.general = [bingEntry];
+
+    const out = await runV1Search({
+      query: 'fix typescript error',
+      engineFilter: ['nonexistent-engine'],
+    });
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(out.vertical).toBe('general');
+    expect(out.degraded).toBe(false);
+  });
+
+  it('dispatches nothing when the filter is recognized only in ANOTHER vertical (no full-roster restore)', async () => {
+    // github-code exists ONLY in the code roster; the caller asks for a
+    // general search filtered to it. Both local checks miss, but the filter
+    // is recognized in the registry — restoring the full general roster
+    // would dispatch engines the caller never selected. The selection stays
+    // restricted: nothing runs, the result surfaces degraded + empty.
+    const codeOnly = makeEntry({ name: 'github-code', results: [] });
+    verticalState.code = [codeOnly.entry];
+
+    const { entry: bingEntry, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    verticalState.general = [bingEntry];
+
+    const out = await runV1Search({
+      query: 'fix typescript error',
+      engineFilter: ['github-code'],
+      category: 'general',
+    });
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(codeOnly.spy).not.toHaveBeenCalled();
+    expect(out.vertical).toBe('general');
+    expect(out.degraded).toBe(true);
+    expect(out.results).toEqual([]);
+    expect(out.enginesUsed).toEqual([]);
   });
 });
 
@@ -1050,13 +1163,11 @@ describe('runV1Search — per-result starvation re-dispatch', () => {
     expect(out.pool_degraded).toBeUndefined();
   });
 
-  it('does not double-count a URL a shared engine returns in both waves', async () => {
+  it('does not ask a shared engine again when a thin vertical starts the general pool', async () => {
     // code + general share an engine name (duckduckgo). A thin code vertical
-    // triggers the starvation re-dispatch to general, where the SAME engine
-    // returns the SAME URL again. WHY: without per-(engine,url) dedupe across
-    // waves the shared URL's RRF contribution + engine_consensus would be
-    // summed twice, inflating its rank on a wasted duplicate. Consensus for a
-    // URL only that one engine returned must stay 1.
+    // starts the general pool, which holds the SAME engine. WHY: the same
+    // query to the same engine returns the same URL; asking again spends a
+    // request and, counted twice, would inflate that URL's consensus.
     const sharedUrl = 'https://shared.test/doc';
     const codeDdg = makeEntry({
       name: 'duckduckgo',
@@ -1074,11 +1185,11 @@ describe('runV1Search — per-result starvation re-dispatch', () => {
     verticalState.general = [generalDdg.entry];
 
     const out = await runV1Search({ query: 'fix typescript error', maxResults: 10 });
-    // Starvation fired (thin code vertical).
-    expect(generalDdg.spy).toHaveBeenCalled();
+    expect(codeDdg.spy).toHaveBeenCalledOnce();
+    expect(generalDdg.spy).not.toHaveBeenCalled();
     const shared = out.results.find((r) => r.url === sharedUrl);
     expect(shared).toBeDefined();
-    // Only duckduckgo returned this URL, across two waves — counted once.
+    // Only duckduckgo returned this URL — counted once.
     expect(shared!.evidence_score?.components.engine_consensus).toBe(1);
     // The URL appears exactly once (dedup intact).
     expect(out.results.filter((r) => r.url === sharedUrl)).toHaveLength(1);
@@ -1350,5 +1461,283 @@ describe('runV1Search — recency boost', () => {
       'https://a.test/1',
       'https://b.test/2',
     ]);
+  });
+});
+
+describe('runV1Search — engineFilter (search_engines parameter)', () => {
+  it('filters engines by name when engineFilter is provided', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    const out = await runV1Search({
+      query: 'test query',
+      engineFilter: ['duckduckgo'],
+    });
+    expect(ddgSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(out.enginesUsed).toEqual(['duckduckgo']);
+  });
+
+  it('matches engine names case-insensitively', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    const out = await runV1Search({
+      query: 'test query',
+      engineFilter: ['DuckDuckGo'],
+    });
+    expect(ddgSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(out.enginesUsed).toEqual(['duckduckgo']);
+  });
+
+  it('falls back to full roster when filter matches nothing', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    await runV1Search({
+      query: 'test query',
+      engineFilter: ['nonexistent-engine'],
+    });
+    // Both engines dispatched when filter matches nothing
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(ddgSpy).toHaveBeenCalledOnce();
+  });
+
+  it('does not filter when engineFilter is empty', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    await runV1Search({
+      query: 'test query',
+      engineFilter: [],
+    });
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(ddgSpy).toHaveBeenCalledOnce();
+  });
+
+  it('does not filter when engineFilter is undefined', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    await runV1Search({ query: 'test query' });
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(ddgSpy).toHaveBeenCalledOnce();
+  });
+
+  it('dispatches a configured opt-in engine when it is the only filter match (no full-roster fallback)', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    // Mojeek is opt-in: never in a default search, but an explicit selection
+    // must dispatch it — not be treated as "unknown engine" and restore the
+    // whole default roster.
+    const { entry: mojeek, spy: mojeekSpy } = makeEntry({
+      name: 'mojeek',
+      optIn: true,
+      results: [makeResult('mojeek', 'https://mojeek.test/z')],
+    });
+    verticalState.general = [bing, ddg, mojeek];
+
+    const out = await runV1Search({
+      query: 'test query',
+      engineFilter: ['mojeek'],
+    });
+    expect(mojeekSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(ddgSpy).not.toHaveBeenCalled();
+    expect(out.enginesUsed).toEqual(['mojeek']);
+  });
+
+  it('keeps the full-roster fallback when the filter matches no configured engine at all', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: mojeek, spy: mojeekSpy } = makeEntry({
+      name: 'mojeek',
+      optIn: true,
+      results: [makeResult('mojeek', 'https://mojeek.test/z')],
+    });
+    verticalState.general = [bing, mojeek];
+
+    await runV1Search({
+      query: 'test query',
+      engineFilter: ['nonexistent-engine'],
+    });
+    // Unknown name: full default roster restored (opt-in still held back).
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(mojeekSpy).not.toHaveBeenCalled();
+  });
+
+  it('dispatches a named opt-in engine alongside a named default engine in the first wave', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    const { entry: mojeek, spy: mojeekSpy } = makeEntry({
+      name: 'mojeek',
+      optIn: true,
+      results: [makeResult('mojeek', 'https://mojeek.test/z')],
+    });
+    verticalState.general = [bing, ddg, mojeek];
+
+    const out = await runV1Search({
+      query: 'test query',
+      engineFilter: ['duckduckgo', 'mojeek'],
+    });
+    expect(ddgSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(mojeekSpy).toHaveBeenCalledOnce();
+    expect(out.enginesUsed.sort()).toEqual(['duckduckgo', 'mojeek']);
+  });
+
+  it('treats a whitespace-padded valid engine name as its trimmed value', async () => {
+    // The cache-key fingerprint trims filter values, so the dispatch gates
+    // must too — otherwise [' duckduckgo '] misses the allowlist, dispatches
+    // the FULL roster, and that response gets cached under the trimmed
+    // single-engine key.
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    const out = await runV1Search({
+      query: 'test query',
+      engineFilter: [' duckduckgo '],
+    });
+    expect(ddgSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(out.enginesUsed).toEqual(['duckduckgo']);
+  });
+
+  it('treats an all-blank engineFilter as no filter', async () => {
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    verticalState.general = [bing, ddg];
+
+    await runV1Search({
+      query: 'test query',
+      engineFilter: ['  ', ''],
+    });
+    // Blank-only list normalises to null: both engines dispatched.
+    expect(bingSpy).toHaveBeenCalledOnce();
+    expect(ddgSpy).toHaveBeenCalledOnce();
+  });
+
+
+  it('asks a named opt-in engine that returns nothing only once', async () => {
+    // Naming an opt-in engine dispatches it first. An empty answer leaves the
+    // pool failing, but a second ask of the same engine with the same query
+    // is a second external request that cannot find anything new.
+    const { entry: bing, spy: bingSpy } = makeEntry({
+      name: 'bing',
+      results: [makeResult('bing', 'https://bing.test/x')],
+    });
+    const { entry: ddg, spy: ddgSpy } = makeEntry({
+      name: 'duckduckgo',
+      results: [makeResult('duckduckgo', 'https://ddg.test/y')],
+    });
+    const { entry: mojeek, spy: mojeekSpy } = makeEntry({
+      name: 'mojeek',
+      optIn: true,
+      results: [],
+    });
+    verticalState.general = [bing, ddg, mojeek];
+
+    await runV1Search({
+      query: 'test query',
+      engineFilter: ['mojeek'],
+    });
+    expect(mojeekSpy).toHaveBeenCalledOnce();
+    expect(bingSpy).not.toHaveBeenCalled();
+    expect(ddgSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('runV1Search — off-query drops across the general fallback', () => {
+  const junk = (e: string) =>
+    ['Best lasagna recipe', 'Cheap flights to Lisbon', 'Garden furniture sale', 'Celebrity gossip'].map(
+      (t, i) => makeResult(e, `https://junk.test/${e}/${i}`, t),
+    );
+  const raw = (name: string, results: RawSearchResult[]): EngineEntry => ({
+    engine: { name, search: vi.fn(async () => results) },
+  });
+
+  it('keeps the vertical\'s dropped sets and reports off_query when the fallback is empty too', async () => {
+    verticalState.code = [raw('codeeng', junk('codeeng'))];
+    verticalState.general = [raw('geneng', junk('geneng'))];
+    const out = await runV1Search({ query: 'typescript generics tutorial', category: 'code', maxResults: 10 });
+    expect(out.results).toEqual([]);
+    expect(out.outcomes.filter((o) => o.offQuery).map((o) => o.engine).sort()).toEqual(['codeeng', 'geneng']);
+    expect(out.pool_degraded?.reasons).toContain('off_query');
+    // both dispatched engines count, not just the fallback's
+    expect(out.pool_degraded?.total).toBe(2);
+  });
+
+  it('does not report off_query when the fallback finds real results', async () => {
+    verticalState.code = [raw('codeeng', junk('codeeng'))];
+    verticalState.general = [
+      raw('geneng', [1, 2, 3].map((i) => makeResult('geneng', `https://ts.test/${i}`, `TypeScript generics tutorial ${i}`))),
+    ];
+    const out = await runV1Search({ query: 'typescript generics tutorial', category: 'code', maxResults: 10 });
+    expect(out.results.length).toBeGreaterThan(0);
+    expect(out.outcomes.some((o) => o.engine === 'codeeng' && o.offQuery)).toBe(true);
+    expect(out.pool_degraded?.reasons ?? []).not.toContain('off_query');
   });
 });

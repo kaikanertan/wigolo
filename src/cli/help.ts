@@ -171,7 +171,7 @@ const TOOL_ALIAS_ROWS: Partial<Record<ToolCommand, string[]>> = {
     '  --exclude-domains=a,b      Drop these domains',
     '  --from=YYYY-MM-DD          Earliest publish date',
     '  --to=YYYY-MM-DD            Latest publish date',
-    '  --no-content               Skip full-content enrichment',
+    '  --no-content               Do not read result pages (the default)',
   ],
   'find-similar': [
     '  --limit=N                  Max results',
@@ -223,6 +223,9 @@ export const HELP_TEXT = `wigolo — local-first web intelligence MCP server
 
 Usage:
   wigolo                  Start MCP server on stdio (default)
+  wigolo mcp [--tools all|<names>]
+                          Start MCP server; lists search, fetch, crawl, extract
+                          unless --tools adds more
   wigolo <command>        Run a subcommand
   wigolo <tool> <args>    Run a tool once (headless). See Tools below.
 
@@ -260,7 +263,7 @@ Tools (one-shot; add --json for machine-readable output, --help for flags):
 
 Advanced:
   warmup [--all|--browser|--reranker|--embeddings]
-                          Re-run component downloads (CI / repair)
+                          Pre-download components ('warmup --help' for all)
 
 Options:
   -h, --help              Print this help

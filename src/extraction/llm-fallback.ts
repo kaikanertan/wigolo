@@ -10,8 +10,11 @@ import {
 } from '../integrations/cloud/llm/cache.js';
 import { hashPrompt, hashSchema } from '../integrations/cloud/llm/hash.js';
 import { allProviders, providerEnvVar, selectProviderWithKeyStore } from '../integrations/cloud/llm/select.js';
-import type { LLMExtractResult, LLMProvider } from '../integrations/cloud/llm/types.js';
+import { resolveModel } from '../integrations/cloud/llm/model-select.js';
+import type { LLMCallOpts, LLMExtractResult, LLMProvider } from '../integrations/cloud/llm/types.js';
 import { validateAgainstSchema } from '../integrations/cloud/llm/validate.js';
+import { anySignal } from '../util/abort.js';
+import { isShuttingDown, shutdownSignal } from '../util/shutdown.js';
 
 const MAX_HTML_BYTES = 50_000;
 
@@ -35,7 +38,7 @@ export interface LLMFallbackResult extends LLMExtractResult {
 const ADAPTERS: Record<
   LLMProvider,
   (
-    opts: { prompt: string; jsonSchema: Record<string, unknown>; signal?: AbortSignal },
+    opts: LLMCallOpts,
     apiKey: string,
   ) => Promise<LLMExtractResult>
 > = {
@@ -76,7 +79,10 @@ export async function extractWithLLM(
   const prompt = buildPrompt(input);
   const promptHash = hashPrompt(prompt);
   const schemaHash = hashSchema(input.jsonSchema);
-  const modelId = `${provider}:default`;
+  // Honor the configured model (WIGOLO_LLM_MODEL[_<PROVIDER>]) the same way the
+  // synthesis path does, and key the cache on it so a model switch is a miss.
+  const model = resolveModel(provider);
+  const modelId = `${provider}:${model}`;
 
   ensureLLMCacheTable();
   const cached = lookupLLMCache(modelId, promptHash, schemaHash);
@@ -93,16 +99,20 @@ export async function extractWithLLM(
   }
 
   let result: LLMExtractResult;
+  const scope = anySignal(input.signal ? [input.signal, shutdownSignal()] : [shutdownSignal()]);
   try {
     result = await ADAPTERS[provider](
-      { prompt, jsonSchema: input.jsonSchema, signal: input.signal },
+      { prompt, jsonSchema: input.jsonSchema, signal: scope.signal, modelOverride: model },
       apiKey,
     );
   } catch (e) {
+    // A server stop is not a model failure: the call reports the stop.
+    if (isShuttingDown()) throw e;
     return emptyResult(input.partial, [
       `LLM fallback (${provider}) failed: ${(e as Error).message}`,
     ]);
   } finally {
+    scope.cleanup();
     budget.remaining = Math.max(0, budget.remaining - 1);
   }
 

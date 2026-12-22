@@ -1,24 +1,33 @@
+import { orderByObjective } from '../objective.js';
+import { matchesCaller } from '../core/off-query.js';
+import { finalResults, finishSearch, latinOnly, markDispatch } from '../bing-script.js';
 import type {
   SearchInput,
   SearchOutput,
   SearchResultItem,
   RawSearchResult,
+  SearchEngine,
   StageResult,
+  Mode,
 } from '../../types.js';
 import type { SmartRouter } from '../../fetch/router.js';
 import type { SearchContext } from '../../providers/search-provider.js';
-import { deduplicateResults } from '../dedup.js';
+import { canonicalResultUrl, deduplicateResults, scriptByUrl } from '../dedup.js';
 import { decomposeQuery } from '../query.js';
 import { validateLinks } from '../validator.js';
 import { rerankResults } from '../rerank.js';
 import { applyAllFilters } from '../filters.js';
 import { runSynthesis } from '../answer-synthesis.js';
 import { applyEvidenceDefault } from '../evidence.js';
-import { normalizeQueries, fanOutSearch, synthesizeIntent, expandIfSingle } from '../multi-query.js';
+import { normalizeQueries, fanOutSearch, synthesizeIntent, expandIfSingle, hasGeneratedSuffix } from '../multi-query.js';
+import { withSearchStatus, type EngineCounts } from '../status.js';
 import { filterByLanguageWithFallback } from '../language-filter.js';
 import { hasRecencyIntent } from '../reranker/recency.js';
-import { cacheSearchResults, getCachedSearchResults } from '../../cache/store.js';
-import { fetchContentForResults } from '../content-fetch.js';
+import { buildSearchCacheKey, cacheSearchResults, getCachedSearchResults } from '../../cache/store.js';
+import { normaliseEngineList } from '../../util/engine-list.js';
+import { fetchContentForResults, type FetchContentContext } from '../content-fetch.js';
+import { readObjectiveTargets, recordPageReads, type ObjectiveReadMemo } from '../objective-reads.js';
+import { pageReadPlan } from '../page-read.js';
 import { getConfig } from '../../config.js';
 import { resolveMode } from '../../util/mode.js';
 import { createLogger } from '../../logger.js';
@@ -65,10 +74,87 @@ export function stripMarkdownBodiesForAnswerMode(
   }
 }
 
+/**
+ * The configured instance was queried but produced nothing because it errored,
+ * so every result came from the fallback engines. Say so instead of serving
+ * them silently. An instance that answered with zero results stays quiet.
+ */
+/** The reason on a zero-result error when no engine failed: the engines answered with nothing. */
+export const LEGACY_NO_RESULTS_REASON = 'No results found';
+
+function instanceFailureWarning(
+  engines: SearchEngine[],
+  enginesUsed: Iterable<string>,
+  errors: string[],
+): string | undefined {
+  if (!engines.some((e) => e.name === 'searxng')) return undefined;
+  if ([...enginesUsed].includes('searxng')) return undefined;
+  const failure = errors.find((e) => /^searxng[:(]/.test(e));
+  if (!failure) return undefined;
+  const reason = failure.slice(failure.indexOf(':') + 1).trim();
+  return `Search engine instance failed (${reason}); results come from fallback engines only.`;
+}
+
+// The legacy fan-out keeps no per-engine telemetry; its error strings start
+// with the engine name ("bing: ..." or "bing(query): ...").
+function legacyEngineCounts(attempted: number, errors: string[]): EngineCounts {
+  const failed = new Set(errors.map((e) => /^[^(:]+/.exec(e)?.[0] ?? e)).size;
+  return { total: Math.max(attempted, failed), failed };
+}
+
+// Stored sets are filtered and capped, so the key carries every option that
+// shapes the set; a narrower request's set never answers a broader one, and a
+// hit needs no re-filtering. The mode is always set, so a legacy key never
+// equals a bare query: rows from older builds (query-only keys) are never read
+// and age out with their TTL. JSON keeps a query list apart from a string
+// that contains " | ", and a string apart from a list.
+export function legacyCacheKey(query: string | string[], input: SearchInput, mode: Mode): string {
+  return buildSearchCacheKey(JSON.stringify(query), {
+    category: input.category,
+    include_domains: input.include_domains,
+    exclude_domains: input.exclude_domains,
+    max_results: input.max_results,
+    from_date: input.from_date,
+    to_date: input.to_date,
+    language: input.language,
+    time_range: input.time_range,
+    exact_match: input.exact_match,
+    search_engines: input.search_engines,
+    mode,
+    search_depth: input.search_depth === 'deep' ? 'deep' : undefined,
+  });
+}
+
+// A call that does not read pages must not get page text an earlier call stored.
+function withoutPageText(results: SearchResultItem[]): SearchResultItem[] {
+  return results.map(({ markdown_content, fetch_failed, content_truncated, content_from_snippet, ...rest }) => rest);
+}
+
+function noResults(errors: string[]): StageResult<SearchOutput> {
+  return {
+    ok: false,
+    error: 'no_results',
+    error_reason: errors.length > 0 ? errors.join('; ') : LEGACY_NO_RESULTS_REASON,
+    stage: 'search',
+  };
+}
+
 export async function runSearxngSearch(
   input: SearchInput,
   ctx: SearchContext,
 ): Promise<StageResult<SearchOutput>> {
+  const errors: string[] = [];
+  const result = await runLegacyBatch(input, ctx, errors);
+  if (ctx.deferResultFilter) return result;
+  const finished = finishSearch(input.query, result);
+  if (input.format !== 'answer' && input.format !== 'stream_answer' &&
+      result.ok && result.data.results.length && finished.ok && !finished.data.results.length) {
+    return noResults(errors);
+  }
+  return orderByObjective(finished, input.objective);
+}
+
+async function runLegacyBatch(input: SearchInput, ctx: SearchContext, errors: string[]): Promise<StageResult<SearchOutput>> {
   const { engines, router, backendStatus, samplingServer, onProgress } = ctx;
   const mode = resolveMode(input.mode);
   const start = Date.now();
@@ -83,7 +169,7 @@ export async function runSearxngSearch(
       return {
         ok: false,
         error: 'invalid_format',
-        error_reason: `format renamed; pass 'evidence' (default — omit) or 'answer'/'stream_answer' for synthesis`,
+        error_reason: `format renamed; omit it (evidence needs read: 1-3) or pass 'answer'/'stream_answer' for synthesis`,
         stage: 'search',
       };
     }
@@ -91,19 +177,37 @@ export async function runSearxngSearch(
       return {
         ok: false,
         error: 'invalid_format',
-        error_reason: `unknown format='${fmt}'. Valid: omit (evidence), 'answer', 'stream_answer'`,
+        error_reason: `unknown format='${fmt}'. Valid: omit (result list), 'answer', 'stream_answer'`,
         stage: 'search',
       };
     }
   }
 
   const maxResults = Math.min(input.max_results ?? DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP);
-  const includeContent = input.include_content ?? true;
+  // An image result's url is its source page, not the asset; never read it.
+  const readPlan = pageReadPlan(input);
+  const includeContent = readPlan.read && input.category !== 'images';
   const contentMaxChars = input.content_max_chars ?? DEFAULT_CONTENT_MAX_CHARS;
   const maxContentChars = input.max_content_chars;
   const maxTotalChars = input.max_total_chars ?? DEFAULT_MAX_TOTAL_CHARS;
   const totalTimeoutMs = config.searchTotalTimeoutMs;
   const fetchTimeoutMs = config.searchFetchTimeoutMs;
+  // A function: recency intent below can turn on force_refresh.
+  const readOptions = (): FetchContentContext => ({
+    contentMaxChars,
+    maxContentChars,
+    maxTotalChars,
+    fetchTimeoutMs,
+    totalDeadline: start + totalTimeoutMs,
+    forceRefresh: input.force_refresh ?? false,
+  });
+  // Objective reads are extra page loads: they get the stage budget core
+  // search gives its reads, not the legacy per-page timeout alone.
+  const objectiveReadOptions = (): FetchContentContext => ({
+    ...readOptions(),
+    stageBudgetMs: input.search_depth === 'deep' ? config.searchStageBudgetDeepMs : config.searchStageBudgetBalancedMs,
+  });
+  const objectiveReads: ObjectiveReadMemo = ctx.objectiveReads ?? new Map();
 
   // when the query has temporal intent ("latest", "recent", "this week", current year),
   // bypass cache and constrain engines to recent results. Existing recency-boost in rerank
@@ -176,7 +280,7 @@ export async function runSearxngSearch(
     const displayQuery = autoExpanded && typeof input.query === 'string'
       ? input.query
       : normalizedQueries[0];
-    const cacheKey = normalizedQueries.join(' | ');
+    const cacheKey = legacyCacheKey(normalizedQueries, input, mode);
 
     const staleMaxSeconds = mode === 'cache' ? config.fastStaleMaxHours * 3600 : 0;
     const cached = input.force_refresh
@@ -187,7 +291,7 @@ export async function runSearxngSearch(
         queries: normalizedQueries,
         stale: cached.stale ?? false,
       });
-      const stamped: SearchResultItem[] = cached.results.slice(0, maxResults).map(r => ({
+      const stamped: SearchResultItem[] = withoutPageText(cached.results).slice(0, maxResults).map(r => ({
         ...r,
         cached: true,
         cached_at: cached.searched_at,
@@ -195,6 +299,7 @@ export async function runSearxngSearch(
       }));
       const _elapsedMq1 = Date.now() - start;
       const output: SearchOutput = {
+        ranking_path: 'cache',
         results: stamped,
         query: displayQuery,
         engines_used: cached.engines_used,
@@ -225,15 +330,16 @@ export async function runSearxngSearch(
           }
         }
         stripMarkdownBodiesForAnswerMode(input, output.results);
-      } else if (output.results.length > 0 && mode !== 'cache') {
+      } else if (includeContent && output.results.length > 0 && mode !== 'cache') {
         await applyEvidenceDefault(input, output, output.results, displayQuery);
       }
-      return { ok: true, data: output };
+      return withSearchStatus({ ok: true, data: output });
     }
 
     let activeEngines = engines;
     if (input.search_engines && input.search_engines.length > 0) {
-      activeEngines = engines.filter(e => input.search_engines!.includes(e.name));
+      const wanted = normaliseEngineList(input.search_engines) ?? [];
+      activeEngines = engines.filter(e => wanted.includes(e.name.toLowerCase()));
       if (activeEngines.length === 0) {
         log.warn('no engines matched search_engines filter, using all', { requested: input.search_engines });
         activeEngines = engines;
@@ -242,10 +348,18 @@ export async function runSearxngSearch(
 
     await emit(1, 5, `Running ${normalizedQueries.length} search queries across engines...`);
 
-    const { results: rawResults, enginesUsed, errors } = await fanOutSearch(
+    const checkSuffixes = autoExpanded && !input.exact_match && !ctx.deferResultFilter &&
+      hasGeneratedSuffix(normalizedQueries);
+    const directUrls = new Set<string>();
+    const { results: rawResults, enginesUsed, errors: batchErrors, attempted } = await fanOutSearch(
       normalizedQueries,
       mode === 'cache' ? activeEngines.slice(0, 1) : activeEngines,
       {
+        onResult: checkSuffixes ? (query, page) => {
+          if (query === normalizedQueries[0]) directUrls.add(canonicalResultUrl(page.url).key);
+        } : undefined,
+        originalQuery: autoExpanded ? displayQuery : undefined,
+        offQueryRenewed: ctx.offQueryRenewed,
         maxResults,
         timeRange: input.time_range,
         language: input.language,
@@ -257,6 +371,8 @@ export async function runSearxngSearch(
       },
     );
 
+    errors.push(...batchErrors);
+
     const filterTargetMq = (input.language ?? 'en').slice(0, 2).toLowerCase();
     const filteredMq = filterByLanguageWithFallback(rawResults, {
       target: filterTargetMq,
@@ -266,21 +382,17 @@ export async function runSearxngSearch(
     const filteredRaw = filteredMq.results;
 
     if (filteredRaw.length === 0 && input.format !== 'answer' && input.format !== 'stream_answer') {
-      return {
-        ok: false,
-        error: 'no_results',
-        error_reason: errors.length > 0 ? errors.join('; ') : 'No results found',
-        stage: 'search',
-      };
+      return noResults(errors);
     }
 
-    await emit(2, 5, `Deduplicating and reranking ${filteredRaw.length} results...`);
+    await emit(2, 5, `Deduplicating and ranking ${filteredRaw.length} results...`);
 
     // snapshot the URLs that matched the phrase pre-dedup so we can
     // rescue results whose post-dedup variant lacks the phrase.
     const exactMatchUrlsMq = collectExactMatchUrls(filteredRaw, exactPhrases);
 
     let merged = deduplicateResults(filteredRaw);
+    const restoreScript = scriptByUrl([...rawResults, ...merged], ctx.scriptSources);
 
     merged = applyAllFilters(merged, {
       includeDomains: input.include_domains,
@@ -299,11 +411,16 @@ export async function runSearxngSearch(
     }
 
     const intentString = synthesizeIntent(normalizedQueries);
-    merged = await rerankResults(intentString, merged, { skip: mode === 'cache' });
+    let rescored = false;
+    merged = await rerankResults(intentString, merged, {
+      skip: mode === 'cache',
+      useReranker: input.search_depth === 'deep',
+      onReranked: () => { rescored = true; },
+    });
     if (mode !== 'cache') merged = await validateLinks(merged);
     merged = merged.slice(0, maxResults);
 
-    const results: SearchResultItem[] = merged.map(m => ({
+    let results: SearchResultItem[] = merged.map(m => restoreScript({
       title: m.title,
       url: m.url,
       snippet: m.snippet,
@@ -317,26 +434,46 @@ export async function runSearxngSearch(
     if (includeContent && results.length > 0) {
       await emit(3, 5, `Fetching content from ${results.length} sources...`);
       const fetchStart = Date.now();
-      await fetchContentForResults(results, router, {
-        contentMaxChars,
-        maxContentChars,
-        maxTotalChars,
-        fetchTimeoutMs,
-        totalDeadline: start + totalTimeoutMs,
-        forceRefresh: input.force_refresh ?? false,
-        maxFetches: input.max_fetches,
+      await fetchContentForResults(readPlan.exact ? results.slice(0, readPlan.limit) : results, router, {
+        ...readOptions(),
+        maxFetches: readPlan.limit,
       });
       fetchElapsed = Date.now() - fetchStart;
     }
 
-    try {
-      cacheSearchResults(cacheKey, results, enginesUsed);
-    } catch (err) {
-      log.warn('failed to cache multi-query search results', { error: String(err) });
+    // A zero-result run must not be served back later as "empty", and a set
+    // built while an engine failed is incomplete: a hit would skip the retry
+    // and drop the failure from the status and warning.
+    if (results.length > 0 && errors.length === 0) {
+      try {
+        cacheSearchResults(cacheKey, results, enginesUsed);
+      } catch (err) {
+        log.warn('failed to cache multi-query search results', { error: String(err) });
+      }
+    }
+
+    // Explicit arrays share this cache key and must see the full set.
+    if (checkSuffixes) {
+      results = results.filter(page =>
+        directUrls.has(canonicalResultUrl(page.url).key) || matchesCaller(displayQuery, page),
+      );
+      if (!results.length && input.format !== 'answer' && input.format !== 'stream_answer') {
+        return { ok: false, error: 'no_results', error_reason: LEGACY_NO_RESULTS_REASON, stage: 'search' };
+      }
+    }
+
+    // Objective reads change this response only: the row above keeps the keyword-order reads.
+    if (includeContent && results.length > 0) {
+      const guidedStart = Date.now();
+      const guided = await readObjectiveTargets(input, results, router, objectiveReadOptions(), objectiveReads);
+      results = guided.items;
+      if (guided.read > 0) fetchElapsed += Date.now() - guidedStart;
+      recordPageReads(ctx.pageReads, results);
     }
 
     const _elapsedMq2 = Date.now() - start;
     const output: SearchOutput = {
+      ranking_path: rescored ? 'ml' : 'standard',
       results,
       query: displayQuery,
       engines_used: enginesUsed,
@@ -346,12 +483,21 @@ export async function runSearxngSearch(
       fetch_time_ms: fetchElapsed,
       queries_executed: normalizedQueries,
     };
-    const combinedMq = [filterWarningsMq, backendStatus?.consumeWarning()].filter(Boolean).join('; ');
+    const combinedMq = [
+      filterWarningsMq,
+      instanceFailureWarning(activeEngines, enginesUsed, errors),
+      backendStatus?.consumeWarning(),
+    ].filter(Boolean).join('; ');
     if (combinedMq) output.warning = combinedMq;
     if (input.format === 'answer' || input.format === 'stream_answer') {
+      const sources = ctx.deferResultFilter ? results : finalResults(input.query, results);
+      if (results.length && !sources.length) {
+        stripMarkdownBodiesForAnswerMode(input, results);
+        return withSearchStatus({ ok: true, data: output }, legacyEngineCounts(attempted, errors));
+      }
       const synth = await runSynthesis({
         query: displayQuery,
-        results,
+        results: sources,
         samplingServer,
         maxTotalChars,
       });
@@ -369,10 +515,10 @@ export async function runSearxngSearch(
         }
       }
       stripMarkdownBodiesForAnswerMode(input, results);
-    } else if (results.length > 0 && mode !== 'cache') {
+    } else if (includeContent && results.length > 0 && mode !== 'cache') {
       await applyEvidenceDefault(input, output, results, displayQuery);
     }
-    return { ok: true, data: output };
+    return withSearchStatus({ ok: true, data: output }, legacyEngineCounts(attempted, errors));
   }
 
   // --- Single-query path ---
@@ -383,13 +529,13 @@ export async function runSearxngSearch(
   const staleMaxSeconds = mode === 'cache' ? config.fastStaleMaxHours * 3600 : 0;
   const cached = input.force_refresh
     ? null
-    : getCachedSearchResults(queryStr, { staleMaxSeconds });
+    : getCachedSearchResults(legacyCacheKey(queryStr, input, mode), { staleMaxSeconds });
   if (cached && !includeContent) {
     log.info('serving search results from cache', {
       query: queryStr,
       stale: cached.stale ?? false,
     });
-    const stamped: SearchResultItem[] = cached.results.slice(0, maxResults).map(r => ({
+    const stamped: SearchResultItem[] = withoutPageText(cached.results).slice(0, maxResults).map(r => ({
       ...r,
       cached: true,
       cached_at: cached.searched_at,
@@ -397,6 +543,7 @@ export async function runSearxngSearch(
     }));
     const _elapsedSq1 = Date.now() - start;
     const output: SearchOutput = {
+      ranking_path: 'cache',
       results: stamped,
       query: queryStr,
       engines_used: cached.engines_used,
@@ -426,15 +573,16 @@ export async function runSearxngSearch(
         }
       }
       stripMarkdownBodiesForAnswerMode(input, output.results);
-    } else if (output.results.length > 0 && mode !== 'cache') {
+    } else if (includeContent && output.results.length > 0 && mode !== 'cache') {
       await applyEvidenceDefault(input, output, output.results, queryStr);
     }
-    return { ok: true, data: output };
+    return withSearchStatus({ ok: true, data: output });
   }
 
   let activeEngines = engines;
   if (input.search_engines && input.search_engines.length > 0) {
-    activeEngines = engines.filter(e => input.search_engines!.includes(e.name));
+    const wanted = normaliseEngineList(input.search_engines) ?? [];
+    activeEngines = engines.filter(e => wanted.includes(e.name.toLowerCase()));
     if (activeEngines.length === 0) {
       log.warn('no engines matched search_engines filter, using all', { requested: input.search_engines });
       activeEngines = engines;
@@ -450,15 +598,18 @@ export async function runSearxngSearch(
 
   const allRaw: RawSearchResult[] = [];
   const enginesUsed = new Set<string>();
-  const errors: string[] = [];
 
   const hasFilterAttrition = !!(input.include_domains?.length || input.exclude_domains?.length);
   const overfetchFactor = hasFilterAttrition ? 3 : 2;
 
+  const offQueryRenewed = ctx.offQueryRenewed ?? new Set<string>();
   const searchPromises = effectiveEngines.flatMap(engine =>
     subQueries.map(async (query) => {
       try {
         const results = await engine.search(query, {
+          originalQuery: queryStr,
+          rawResults: true,
+          offQueryRenewed,
           maxResults: maxResults * overfetchFactor,
           timeRange: input.time_range,
           language: input.language,
@@ -469,7 +620,7 @@ export async function runSearxngSearch(
           category: input.category,
         });
         for (const r of results) {
-          allRaw.push(r);
+          allRaw.push(markDispatch(r, latinOnly(queryStr)));
           enginesUsed.add(engine.name);
         }
       } catch (err) {
@@ -491,21 +642,17 @@ export async function runSearxngSearch(
   const filteredAllRaw = filteredSq.results;
 
   if (filteredAllRaw.length === 0 && input.format !== 'answer' && input.format !== 'stream_answer') {
-    return {
-      ok: false,
-      error: 'no_results',
-      error_reason: errors.length > 0 ? errors.join('; ') : 'No results found',
-      stage: 'search',
-    };
+    return noResults(errors);
   }
 
-  await emit(2, 5, `Deduplicating and reranking ${filteredAllRaw.length} results...`);
+  await emit(2, 5, `Deduplicating and ranking ${filteredAllRaw.length} results...`);
 
   // snapshot exact-phrase hits pre-dedup, then union with post-dedup
   // matches when filtering (same rationale as the multi-query path above).
   const exactMatchUrlsSq = collectExactMatchUrls(filteredAllRaw, exactPhrases);
 
   let merged = deduplicateResults(filteredAllRaw);
+  const restoreScript = scriptByUrl([...allRaw, ...merged], ctx.scriptSources);
 
   merged = applyAllFilters(merged, {
     includeDomains: input.include_domains,
@@ -523,12 +670,11 @@ export async function runSearxngSearch(
     });
   }
 
-  merged = await rerankResults(queryStr, merged, { skip: mode === 'cache' });
   if (mode !== 'cache') merged = await validateLinks(merged);
 
   merged = merged.slice(0, maxResults);
 
-  const results: SearchResultItem[] = merged.map(m => ({
+  let results: SearchResultItem[] = merged.map(m => restoreScript({
     title: m.title,
     url: m.url,
     snippet: m.snippet,
@@ -542,26 +688,32 @@ export async function runSearxngSearch(
   if (includeContent && results.length > 0) {
     await emit(3, 5, `Fetching content from ${results.length} sources...`);
     const fetchStart = Date.now();
-    await fetchContentForResults(results, router, {
-      contentMaxChars,
-      maxContentChars,
-      maxTotalChars,
-      fetchTimeoutMs,
-      totalDeadline: start + totalTimeoutMs,
-      forceRefresh: input.force_refresh ?? false,
-      maxFetches: input.max_fetches,
+    await fetchContentForResults(readPlan.exact ? results.slice(0, readPlan.limit) : results, router, {
+      ...readOptions(),
+      maxFetches: readPlan.limit,
     });
     fetchElapsed = Date.now() - fetchStart;
   }
 
-  try {
-    cacheSearchResults(queryStr, results, [...enginesUsed]);
-  } catch (err) {
-    log.warn('failed to cache search results', { error: String(err) });
+  if (results.length > 0 && errors.length === 0) {
+    try {
+      cacheSearchResults(legacyCacheKey(queryStr, input, mode), results, [...enginesUsed]);
+    } catch (err) {
+      log.warn('failed to cache search results', { error: String(err) });
+    }
+  }
+
+  if (includeContent && results.length > 0) {
+    const guidedStart = Date.now();
+    const guided = await readObjectiveTargets(input, results, router, objectiveReadOptions(), objectiveReads);
+    results = guided.items;
+    if (guided.read > 0) fetchElapsed += Date.now() - guidedStart;
+    recordPageReads(ctx.pageReads, results);
   }
 
   const _elapsedSq2 = Date.now() - start;
   const output: SearchOutput = {
+    ranking_path: 'standard',
     results,
     query: queryStr,
     engines_used: [...enginesUsed],
@@ -570,12 +722,21 @@ export async function runSearxngSearch(
     search_time_ms: searchElapsed,
     fetch_time_ms: fetchElapsed,
   };
-  const combinedSq = [filterWarningsSq, backendStatus?.consumeWarning()].filter(Boolean).join('; ');
+  const combinedSq = [
+    filterWarningsSq,
+    instanceFailureWarning(effectiveEngines, enginesUsed, errors),
+    backendStatus?.consumeWarning(),
+  ].filter(Boolean).join('; ');
   if (combinedSq) output.warning = combinedSq;
   if (input.format === 'answer' || input.format === 'stream_answer') {
+    const sources = ctx.deferResultFilter ? results : finalResults(input.query, results);
+    if (results.length && !sources.length) {
+      stripMarkdownBodiesForAnswerMode(input, results);
+      return withSearchStatus({ ok: true, data: output }, legacyEngineCounts(effectiveEngines.length, errors));
+    }
     const synth = await runSynthesis({
       query: queryStr,
-      results,
+      results: sources,
       samplingServer,
       maxTotalChars,
     });
@@ -593,9 +754,9 @@ export async function runSearxngSearch(
       }
     }
     stripMarkdownBodiesForAnswerMode(input, results);
-  } else if (results.length > 0 && mode !== 'cache') {
+  } else if (includeContent && results.length > 0 && mode !== 'cache') {
     await applyEvidenceDefault(input, output, results, queryStr);
   }
-  return { ok: true, data: output };
+  return withSearchStatus({ ok: true, data: output }, legacyEngineCounts(effectiveEngines.length, errors));
 }
 

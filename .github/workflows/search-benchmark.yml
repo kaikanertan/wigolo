@@ -1,46 +1,134 @@
-name: Search Benchmark
+name: Referee
 
+# Manual only: runs a named referee set against a named wigolo version on the
+# CI machines. Not run on push, and not scheduled.
 on:
-  schedule:
-    - cron: '0 7 * * 1'  # Weekly, Monday 07:00 UTC
   workflow_dispatch:
     inputs:
-      filter:
-        description: 'Filter benchmarks by category/id/tag'
-        required: false
+      set:
+        description: 'Referee set to run'
+        required: true
+        default: toy
         type: string
+      version:
+        description: 'Published wigolo version from npm (for example 0.3.4). Empty runs the checked-out source.'
+        required: false
+        default: ''
+        type: string
+      os:
+        description: 'Machines to run on'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - ubuntu
+          - macos
+          - windows
+
+permissions:
+  contents: read
 
 jobs:
-  benchmark:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          CHOICE: ${{ inputs.os }}
+        run: |
+          if [ "$CHOICE" = "all" ]; then
+            echo 'matrix=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=[\"${CHOICE}-latest\"]" >> "$GITHUB_OUTPUT"
+          fi
 
+  referee:
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SET: ${{ inputs.set }}
+      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - run: npm ci
 
-      - run: npm run build
+      - name: Build from source
+        if: ${{ inputs.version == '' }}
+        run: npm run build
 
-      - name: Run search benchmark
-        run: npm run bench:search -- ${{ github.event.inputs.filter && format('--filter {0}', github.event.inputs.filter) || '' }}
+      - name: Install published version
+        if: ${{ inputs.version != '' }}
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+        run: |
+          dir="${RUNNER_TEMP}/wigolo-published"
+          mkdir -p "$dir"
+          npm install --prefix "$dir" "wigolo@${VERSION}"
+          echo "BUILD_DIR=${dir}/node_modules/wigolo/dist" >> "$GITHUB_ENV"
 
-      - name: Upload benchmark results
+      - name: Run referee
+        run: |
+          if [ "$SET" = "surface" ]; then
+            npm run referee:surface -- ${BUILD_DIR:+--build "$BUILD_DIR"}
+          elif [ -n "${BUILD_DIR:-}" ]; then
+            npm run referee -- --set "$SET" --build "$BUILD_DIR"
+          else
+            npm run referee -- --set "$SET"
+          fi
+
+      # A set with no limits passes; a set whose run wrote no report fails.
+      - name: Check limits
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          reports=(benchmarks/referee/runs/*/report.json)
+          if [ ${#reports[@]} -eq 0 ]; then echo "no report to check"; exit 1; fi
+          status=0
+          for f in "${reports[@]}"; do
+            out="$(npm run --silent referee:limits -- "$f")" || status=1
+            printf '%s\n' "$out"
+            printf '### Limits (%s)\n\n```\n%s\n```\n' "${{ matrix.os }}" "$out" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+      - name: Add report to job summary
+        if: ${{ always() }}
+        run: |
+          for f in benchmarks/referee/runs/*/report.md; do
+            [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+          true
+
+      - name: Upload report and traces
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: search-benchmark-${{ github.run_number }}
+          name: referee-${{ inputs.set }}-${{ inputs.version == '' && 'source' || inputs.version }}-${{ matrix.os }}
+          # Name the files to keep instead of excluding folders: the upload
+          # still walks an excluded folder, and on Windows a task's sandbox
+          # holds a browser cache folder it may not read (EPERM).
           path: |
-            benchmarks/search/output/search-benchmark.json
-            benchmarks/search/output/search-benchmark.md
-          retention-days: 90
-
-      - name: Check for regressions
-        run: |
-          MRR=$(node -e "const r=require('./benchmarks/search/output/search-benchmark.json'); console.log(r.summary.meanReciprocalRank)")
-          echo "MRR: $MRR"
-          node -e "if (parseFloat('$MRR') < 0.4) { console.error('MRR below threshold (0.4)'); process.exit(1); }"
+            benchmarks/referee/runs/*/report.json
+            benchmarks/referee/runs/*/report.md
+            benchmarks/referee/runs/*/run.json
+            benchmarks/referee/runs/*/traces/**
+          if-no-files-found: error
+          retention-days: 30

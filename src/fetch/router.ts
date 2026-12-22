@@ -1,6 +1,6 @@
 import { getConfig, type Config } from '../config.js';
 import { createLogger } from '../logger.js';
-import { contentAppearsEmpty } from './content-check.js';
+import { contentAppearsEmpty, looksLikeShell } from './content-check.js';
 import { getAuthOptions } from './auth.js';
 import { fetchWithPlaywright, shouldEscalate } from './playwright-tier.js';
 import { describeFetchError } from './error-describe.js';
@@ -40,9 +40,13 @@ import {
   type ClearanceTier,
 } from './clearance-reuse.js';
 import { ChallengeBlockedError } from './browser-pool.js';
+import { isBlockPageAfterPass } from './blocked-page.js';
+import { isResponseTooLarge } from './read-capped.js';
 import { classifyChallenge } from './challenge-classify.js';
 import { BrowserAcquirer, BROWSER_INSTALLING_NOTE, BROWSER_UNAVAILABLE_ERROR } from './browser-acquire.js';
+import { BrowserLaunchError, BROWSER_ENGINE_UNAVAILABLE, PLAYWRIGHT_NOT_INSTALLED } from './machine-failure.js';
 import { anySignal } from '../util/abort.js';
+import { throwIfShuttingDown } from '../util/shutdown.js';
 import { guardFetchUrl, guardResolvedHost } from '../watch/ssrf.js';
 import {
   isRedditUrl,
@@ -392,7 +396,7 @@ export async function defaultPdfProbe(url: string, signal?: AbortSignal): Promis
 }
 
 /** A fetch outcome is a StageError (not content) when it carries a string `error`. */
-function isStageError(x: RawFetchResult | StageError): x is StageError {
+export function isStageError(x: RawFetchResult | StageError): x is StageError {
   return 'error' in x && typeof (x as { error?: unknown }).error === 'string';
 }
 
@@ -481,6 +485,16 @@ function isConnectionTimeout(err: unknown): boolean {
   if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
   const code = (err as Error & { code?: string }).code;
   return code !== undefined && TIMEOUT_ERROR_CODES.has(code);
+}
+
+/** The browser engine cannot run on this machine: a machine-side failure, not a page one. */
+function browserStartFailure(reason: string): StageError {
+  return {
+    error: BROWSER_ENGINE_UNAVAILABLE,
+    error_reason: reason,
+    stage: 'fetch',
+    hint: 'run `wigolo doctor` to see why the browser engine cannot start',
+  };
 }
 
 export class SmartRouter {
@@ -673,7 +687,6 @@ export class SmartRouter {
         return this.toRawFetchResult(result);
       }
     }
-    if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
     // Domain-marked / binary auto path — not an anti-bot escalation, so 'auto'
     // leaves it unhardened; 'on' still hardens every browser fetch.
     return this.browserFetch(url, {
@@ -703,7 +716,7 @@ export class SmartRouter {
     url: string,
     options: BrowserFetchArgs & { fallback?: RawFetchResult },
   ): Promise<RawFetchResult | StageError> {
-    if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
+    if (!this.browserPool) return browserStartFailure('no browser engine is configured for this fetcher');
 
     const { fallback, ...browserOptions } = options;
     const acquired = await this.browserAcquirer.ensureBrowser();
@@ -716,11 +729,21 @@ export class SmartRouter {
         // acquire it, we must NOT fall back to returning that shell as content —
         // guard it so a challenge fallback becomes blocked_by_challenge, while
         // legit lower-tier content passes through unchanged with the note.
-        return this.guardChallengeShell({ ...fallback, warning: BROWSER_INSTALLING_NOTE });
+        return this.guardChallengeShell({
+          ...fallback,
+          warning: BROWSER_INSTALLING_NOTE,
+          // The escalation happened because the browser was the only tier that
+          // could render this page. When the lower-tier body carries shell
+          // markers, say so: the note explains why the fetch degraded, and this
+          // flag tells the caller the body is a placeholder rather than content.
+          // Use the shell predicate, not contentAppearsEmpty: a merely short
+          // page must not be labelled as needing JavaScript.
+          ...(looksLikeShell(fallback.html) ? { jsRequired: true } : {}),
+        });
       }
       logger.info('browser engine not ready within budget and no lower-tier content — failing with actionable error', { url });
       return {
-        error: 'browser_engine_unavailable',
+        error: BROWSER_ENGINE_UNAVAILABLE,
         error_reason: BROWSER_UNAVAILABLE_ERROR,
         stage: 'fetch',
         hint: 'run `wigolo warmup --browser` to install the browser engine now, then retry',
@@ -788,6 +811,7 @@ export class SmartRouter {
           solve_method: null,
         };
       }
+      if (err instanceof BrowserLaunchError) return browserStartFailure(err.message);
       throw err;
     }
   }
@@ -823,7 +847,8 @@ export class SmartRouter {
       const direct = this.guardChallengeShell(
         await this.browserPool.fetchWithBrowser(url, { ...browserOptions, forceNoProxy: true }),
       );
-      if (isStageError(direct)) return null; // still blocked — fall through to fast-fail
+      // Still blocked, or "cleared" onto a block page with no challenge marker — fall through to fast-fail.
+      if (isStageError(direct) || isBlockPageAfterPass(direct.html)) return null;
       logger.info('direct-egress retry cleared the managed challenge', { url });
       return direct;
     } catch {
@@ -946,6 +971,9 @@ export class SmartRouter {
     url: string,
     options: RouterFetchOptions = {},
   ): Promise<RawFetchResult | StageError> {
+    // A server shutdown refuses new fetches. The fetch tiers cancel the ones
+    // in flight themselves, so the caller's signal is passed on unchanged.
+    throwIfShuttingDown();
     const { renderJs = 'auto', useAuth = false, headers, screenshot, actions, mode, conditionalHeaders, signal } = options;
     const config = getConfig();
     const logger = createLogger('fetch');
@@ -995,6 +1023,7 @@ export class SmartRouter {
           html: staticResult.html,
           contentType: 'text/html',
           statusCode: 200,
+          statusUnknown: true,
           method: 'http',
           headers: {},
         };
@@ -1017,9 +1046,13 @@ export class SmartRouter {
           html: staticResult.html,
           contentType: 'text/html',
           statusCode: 200,
+          statusUnknown: true,
           method: 'http',
           headers: {},
           warning: BROWSER_INSTALLING_NOTE,
+          // Same contract as the browserFetch fallback: a shell body returned
+          // because the engine is still installing must not read as content.
+          ...(looksLikeShell(staticResult.html) ? { jsRequired: true } : {}),
         });
       }
       try {
@@ -1030,16 +1063,18 @@ export class SmartRouter {
           html: pw.html,
           contentType: 'text/html',
           statusCode: 200,
+          statusUnknown: true,
           method: 'browser',
           headers: {},
           escalated: true,
           contentCompleteness: pw.completeness,
         };
       } catch (err) {
-        if (err instanceof Error && err.message === 'playwright_not_installed') {
+        if (err instanceof BrowserLaunchError) return browserStartFailure(err.message);
+        if (err instanceof Error && err.message === PLAYWRIGHT_NOT_INSTALLED) {
           const hint = (err as Error & { hint?: string }).hint ?? 'npx playwright install chromium';
           return {
-            error: 'playwright_not_installed',
+            error: PLAYWRIGHT_NOT_INSTALLED,
             error_reason: 'Stealth mode requested but Playwright chromium is not installed',
             stage: 'fetch',
             hint,
@@ -1074,13 +1109,14 @@ export class SmartRouter {
       this.ensureStats(domain);
       const raw = this.toRawFetchResult(result);
       // Don't probe content of a 304 — body is empty by spec, not a SPA shell.
-      raw.jsRequired = result.statusCode === 304 ? false : contentAppearsEmpty(result.html);
+      // Use the structural predicate so the flag means the same thing in every
+      // mode: "this body carries shell markers", not "this body is short".
+      raw.jsRequired = result.statusCode === 304 ? false : looksLikeShell(result.html);
       return raw;
     }
 
     // Actions always force Playwright --- actions need a live browser page
     if (actions && actions.length > 0) {
-      if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
       const authOptions = useAuth ? (await getAuthOptions() ?? {}) : {};
       logger.debug('routing to playwright', { url, reason: 'actions present' });
       return this.browserFetch(url, {
@@ -1095,7 +1131,6 @@ export class SmartRouter {
 
     // Always Playwright for auth or explicit override
     if (renderJs === 'always' || useAuth) {
-      if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
       const authOptions = useAuth ? (await getAuthOptions() ?? {}) : {};
       logger.debug('routing to playwright', { url, reason: useAuth ? 'auth' : 'render_js=always' });
       // Explicit browser request (auth / render_js:always) — not an anti-bot
@@ -1287,7 +1322,6 @@ export class SmartRouter {
             return this.guardChallengeShell(tlsTry.result);
           }
         }
-        if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
         logger.info('challenge shell at 2xx: escalating to browser', {
           url,
           domain,
@@ -1313,7 +1347,6 @@ export class SmartRouter {
         if (tlsTry.ok) {
           return tlsTry.result;
         }
-        if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
         logger.info('anti-bot signal: tls tier failed, escalating to playwright', {
           url,
           domain,
@@ -1344,7 +1377,6 @@ export class SmartRouter {
         isAntiBotStatus(result.statusCode) &&
         isChallengeResponse(result.statusCode, result.html, result.headers)
       ) {
-        if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
         logger.info('anti-bot challenge: escalating to browser (tls tier disabled)', {
           url,
           domain,
@@ -1369,7 +1401,6 @@ export class SmartRouter {
       const status = result.statusCode;
       const isSuccessful = status >= 200 && status < 300;
       if (isSuccessful && contentAppearsEmpty(result.html)) {
-        if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
         logger.info('SPA shell detected, marking domain for playwright', { url, domain });
         stats.preferPlaywright = true;
         // Benign SPA render — anti-bot hardening only when the mode is 'on'.
@@ -1401,6 +1432,9 @@ export class SmartRouter {
       // future branch reaches here with one.
       return this.guardChallengeShell(this.toRawFetchResult(result));
     } catch (err) {
+      // Over the size cap: another tier would just download the same body
+      // again, and it says nothing about the domain's health.
+      if (isResponseTooLarge(err)) throw err;
       stats.failureCount++;
       logger.warn('http fetch failed', {
         url,
@@ -1427,7 +1461,6 @@ export class SmartRouter {
       }
 
       if (stats.failureCount >= threshold) {
-        if (!this.browserPool) throw new Error('SmartRouter: browserPool not configured');
         logger.info('failure threshold reached, marking domain for playwright', { url, domain, threshold });
         stats.preferPlaywright = true;
         // Repeated plain-HTTP failure is not itself an anti-bot signal —
@@ -1554,6 +1587,7 @@ export class SmartRouter {
     try {
       r = await this.tlsFetcher(url, { headers: tlsHeaders, signal });
     } catch (err) {
+      if (isResponseTooLarge(err)) throw err;
       if (err instanceof TlsTierUnavailableError) {
         logger.debug('tls tier unavailable, escalating', { url, domain });
         return { ok: false, reason: 'unavailable', error: err };

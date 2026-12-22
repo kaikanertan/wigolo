@@ -10,7 +10,9 @@ import { getConfig } from '../config.js';
 import { searxngConfigured } from '../searxng/enabled.js';
 import { createLogger } from '../logger.js';
 import { ensureAdminToken, readAdminToken, tokenMatches } from './admin-token.js';
-import { resetBreakers, getBreakerSnapshot } from '../search/core/engine-base.js';
+import { browserReadyForWork } from '../fetch/browser-acquire.js';
+import { resetBreakers } from '../search/core/engine-base.js';
+import { listEngineRecords } from '../search/core/engine-ledger.js';
 import { resolveApiToken } from './rest/auth.js';
 import type { RestRouter } from './rest/router.js';
 
@@ -36,6 +38,28 @@ function envTimeoutMs(name: string, fallback: number): number {
   return fallback;
 }
 
+/**
+ * Parse `WIGOLO_SERVE_ALLOWED_ORIGINS`: comma-separated exact origins that may
+ * reach the MCP transport from a client that sends `Origin` without a CORS
+ * preflight (no CORS headers are sent). Matching is exact; any
+ * entry with a wildcard (or the opaque `null` origin) is dropped, so the list
+ * can never widen into "allow everything".
+ */
+export function parseAllowedOrigins(raw: string | undefined): Set<string> {
+  const origins = new Set<string>();
+  if (!raw) return origins;
+  for (const part of raw.split(',')) {
+    const origin = part.trim();
+    if (!origin) continue;
+    if (origin.includes('*') || origin === 'null') {
+      log.warn('Ignoring invalid WIGOLO_SERVE_ALLOWED_ORIGINS entry (exact origins only)', { origin });
+      continue;
+    }
+    origins.add(origin);
+  }
+  return origins;
+}
+
 export interface DaemonOptions {
   port: number;
   host: string;
@@ -50,6 +74,11 @@ export interface DaemonOptions {
    * actually binding a public interface.
    */
   restBindHost?: string;
+  /**
+   * Exact browser origins allowed on the MCP transport. Defaults to
+   * `WIGOLO_SERVE_ALLOWED_ORIGINS`. Only honoured when an API token is set.
+   */
+  allowedOrigins?: string[];
 }
 
 export class DaemonHttpServer {
@@ -64,6 +93,7 @@ export class DaemonHttpServer {
   private readonly apiToken: string | null;
   private readonly allowUnauthenticated: boolean;
   private readonly restBindHost: string;
+  private readonly allowedOrigins: Set<string>;
   private restRouter: RestRouter | null = null;
   private restRouterPromise: Promise<RestRouter> | null = null;
 
@@ -75,6 +105,9 @@ export class DaemonHttpServer {
     this.apiToken = options.apiToken !== undefined ? options.apiToken : resolveApiToken();
     this.allowUnauthenticated = options.allowUnauthenticated ?? false;
     this.restBindHost = options.restBindHost ?? options.host;
+    this.allowedOrigins = options.allowedOrigins !== undefined
+      ? parseAllowedOrigins(options.allowedOrigins.join(','))
+      : parseAllowedOrigins(process.env.WIGOLO_SERVE_ALLOWED_ORIGINS);
   }
 
   /**
@@ -101,19 +134,22 @@ export class DaemonHttpServer {
 
   /**
    * Gate the MCP transport routes (/mcp, /sse, /messages). Returns true when the
-   * request was rejected (a response was written). A browser `Origin` is always
-   * rejected, including in token mode, so a page cannot drive the transport.
+   * request was rejected (a response was written). A browser `Origin` is
+   * rejected unless a token is configured and the origin is listed exactly in
+   * `WIGOLO_SERVE_ALLOWED_ORIGINS`; even then the bearer token below must match.
    * In token mode the bearer token authorizes remote MCP clients, so Host is not
    * restricted. In open mode, the loopback Host allowlist blocks DNS rebinding.
    */
   private mcpTransportRejected(req: IncomingMessage, res: ServerResponse): boolean {
-    if (req.headers.origin !== undefined) {
+    const origin = req.headers.origin;
+    const originAllowed = origin !== undefined && !!this.apiToken && this.allowedOrigins.has(origin);
+    if (origin !== undefined && !originAllowed) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ok: false,
         error: 'Forbidden: browser origin not allowed',
         error_reason: 'origin_not_allowed',
-        hint: 'Browser-origin requests are not supported on the MCP transport. Use a server-side or CLI client.',
+        hint: 'Browser-origin requests are refused on the MCP transport unless an API token is set and the origin is listed in WIGOLO_SERVE_ALLOWED_ORIGINS.',
       }));
       return true;
     }
@@ -159,6 +195,10 @@ export class DaemonHttpServer {
       ensureAdminToken(getConfig().dataDir);
     } catch (err) {
       log.warn('Failed to write daemon admin token', { error: String(err) });
+    }
+
+    if (this.allowedOrigins.size > 0 && !this.apiToken) {
+      log.warn('WIGOLO_SERVE_ALLOWED_ORIGINS is ignored because no API token is configured (set WIGOLO_API_TOKEN or WIGOLO_API_TOKEN_FILE)');
     }
 
     this.subsystems.bootstrapSearxng().catch((err) => {
@@ -255,11 +295,19 @@ export class DaemonHttpServer {
 
   private handleHealthRequest(res: ServerResponse): void {
     try {
+      const browserPool = this.subsystems?.browserPool ?? null;
       const report = probeHealth({
         backendStatus: this.subsystems?.backendStatus ?? null,
-        browserPool: this.subsystems?.browserPool ?? null,
+        browserPool,
         startedAt: this.startedAt,
         searxngConfigured: searxngConfigured(getConfig()),
+        // #673: pool presence does not prove an engine is installed. The probe is
+        // a single `existsSync` per engine, and it runs only when a pool exists.
+        // The value is not cached, so a lazy install shows up in the next
+        // `/health` response. Probe every engine browser work needs (#694): the
+        // pool's configured types plus Chromium, which the acquisition gate
+        // checks before the pool launches.
+        browserInstalled: browserPool ? browserReadyForWork(browserPool.getConfiguredTypes()) : undefined,
       });
 
       const statusCode = report.status === 'down' ? 503 : 200;
@@ -321,7 +369,7 @@ export class DaemonHttpServer {
 
     resetBreakers();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ reset: true, breakers: getBreakerSnapshot() }));
+    res.end(JSON.stringify({ reset: true, breakers: listEngineRecords() }));
   }
 
   private async handleStreamableHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

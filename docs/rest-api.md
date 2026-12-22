@@ -27,7 +27,7 @@ Defaults: `127.0.0.1:3333` (override with `WIGOLO_DAEMON_PORT` / `WIGOLO_DAEMON_
 | `/openapi.json` | GET | The OpenAPI 3.1 contract (also at `/v1/openapi.json`). |
 | `/mcp` | POST/GET/DELETE | Remote MCP over StreamableHTTP — point HTTP-capable MCP clients here. |
 | `/sse` + `/messages` | GET / POST | Legacy MCP-over-SSE transport. |
-| `/admin/reset-breakers` | POST | Operator control route (resets search-engine circuit breakers). Guarded by a per-process token written owner-only to disk; used by `wigolo doctor --fix`. |
+| `/admin/reset-breakers` | POST | Operator control route: clears every search engine's rest, so engines that were being skipped are called again. Rests are shared on disk, so this clears them for every wigolo process. Guarded by a per-process token written owner-only to disk. `wigolo doctor --fix` clears the same rests directly, without this route. |
 
 ## Auth model — fail closed
 
@@ -74,7 +74,7 @@ curl -s -X POST http://127.0.0.1:3477/v1/search \
 ```
 
 ```json
-{"results":[{"title":"...","url":"https://github.com/KnockOutEZ/wigolo",
+{"status":"ok","results":[{"title":"...","url":"https://github.com/KnockOutEZ/wigolo",
   "snippet":"wigolo runs on your machine as an MCP server ...",
   "relevance_score":0.968,
   "evidence_score":{"final":0.224,"components":{"base_rrf":0.023,"domain_quality":1,
@@ -91,7 +91,7 @@ curl -s -H "Authorization: Bearer $WIGOLO_API_TOKEN" http://<host>:3333/v1/tools
 
 ## OpenAPI as the machine contract
 
-`GET /openapi.json` returns OpenAPI **3.1.0** (`info.title: "wigolo REST API"`, versioned with the release — currently `0.2.0`) covering every route, parameter schema, and the enforced clamps. Generate clients from it, validate against it, or hand it to an agent as the tool contract. The [SDKs](./sdks.md) are drift-tested against this document.
+`GET /openapi.json` returns OpenAPI **3.1.0** (`info.title: "wigolo REST API"`, versioned with the release) covering every route, parameter schema, and the enforced clamps. Generate clients from it, validate against it, or hand it to an agent as the tool contract. The [SDKs](./sdks.md) are drift-tested against this document.
 
 ## Compat shim
 
@@ -100,5 +100,14 @@ curl -s -H "Authorization: Bearer $WIGOLO_API_TOKEN" http://<host>:3333/v1/tools
 ## Error shape
 
 Non-2xx responses carry a consistent JSON body: `error` (message), `error_reason` (stable machine code, e.g. `unauthorized`, `host_not_allowed`), and where relevant a `hint` naming the exact env var or flag to fix it. Degraded-but-successful tool calls stay 2xx with in-body `warning`/`error` fields — inspect those rather than relying on status codes alone.
+
+`POST /v1/search` maps the search `status` to the HTTP status:
+
+| `status` | HTTP | Body |
+|---|---|---|
+| `ok`, `partial`, `empty` | 200 | The search response. `partial` and `empty` carry a `reason`. |
+| `failed` | 502 | The full search response (`results`, `status`, `reason`, `engine_telemetry`, ...) plus `ok: false`, `error` (message), `error_reason` (the same code as `reason`: `all_engines_failed`, `some_engines_failed` or `off_query`) and `stage: "search"`. |
+
+Proxies and retry middleware often retry a 502. A failed search can succeed on a retry when the engines recover, but cap retries. The compat shim's search route also returns 502 `{success: false}` for a failed search.
 
 [← Docs index](./README.md) · [Next: SDKs](./sdks.md)

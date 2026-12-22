@@ -113,7 +113,7 @@ export function routeTimeout(tool: string): HttpError {
 const UNAVAILABILITY_REASONS = new Set(['browser_engine_unavailable', 'search_backend_unavailable']);
 
 /** Exact fetch-stage upstream failure reason codes → 502. */
-const FETCH_UPSTREAM_REASONS = new Set(['blocked_by_challenge', 'fetch_failed', 'upstream_error', 'http_error']);
+const FETCH_UPSTREAM_REASONS = new Set(['blocked_by_challenge', 'fetch_failed', 'upstream_error', 'http_error', 'response_too_large']);
 
 /** Explicit (stage, reason) semantic-validation allowlist → 400. */
 const SEMANTIC_VALIDATION_REASONS = new Set([
@@ -125,6 +125,14 @@ const SEMANTIC_VALIDATION_REASONS = new Set([
   'unsupported_scheme',
 ]);
 
+/** Upstream HTTP failures are coded `http_<status>` (see tools/fetch.ts) → 502. */
+const HTTP_STATUS_CODE = /^http_\d{3}$/;
+
+/**
+ * A tool failure. NOTE the field convention here is the inverse of
+ * `ErrorEnvelope` above: on a StageResult `error` is the machine code and
+ * `error_reason` is the human sentence.
+ */
 export interface StageFailure {
   error: string;
   error_reason: string;
@@ -134,12 +142,13 @@ export interface StageFailure {
 /**
  * Map a StageResult failure to an HTTP status. Conservative + table-driven:
  * 503 for known unavailability, 502 for fetch-stage upstream failures, 400 for
- * the explicit semantic-validation allowlist, else 500. Never substring-scans.
+ * the explicit semantic-validation allowlist, else 500. Keyed on the machine
+ * code (`error`), never a substring scan of the `error_reason` sentence.
  */
 export function statusForStageResult(f: StageFailure): number {
-  if (UNAVAILABILITY_REASONS.has(f.error_reason)) return 503;
-  if (f.stage === 'fetch' && FETCH_UPSTREAM_REASONS.has(f.error_reason)) return 502;
-  if (SEMANTIC_VALIDATION_REASONS.has(f.error_reason)) return 400;
+  if (UNAVAILABILITY_REASONS.has(f.error)) return 503;
+  if (f.stage === 'fetch' && (FETCH_UPSTREAM_REASONS.has(f.error) || HTTP_STATUS_CODE.test(f.error))) return 502;
+  if (SEMANTIC_VALIDATION_REASONS.has(f.error)) return 400;
   return 500;
 }
 
@@ -156,12 +165,25 @@ export function statusForCrawlCacheError(errorKey: string): number {
   return 500;
 }
 
+/** Human sentence for each failed-search reason code. */
+const SEARCH_FAILED_SENTENCES: Record<string, string> = {
+  all_engines_failed: 'Every search engine failed',
+  some_engines_failed: 'No results, and some search engines failed',
+  off_query: 'The search engines answered with pages unrelated to the query',
+};
+
+export function searchFailedSentence(reason: string | undefined): string {
+  return (reason ? SEARCH_FAILED_SENTENCES[reason] : undefined) ?? 'Search failed';
+}
+
 /**
- * Search returns `ok:true` with an optional `data.error`. A set `error`
- * (all-engines-failed) is mapped like a failure (500). A `warning`-only /
- * degraded result stays 200 → return null (no remap).
+ * Search returns `ok:true` with a `status`. `failed` (no results, engines
+ * failed upstream) → 502, the same class as an upstream fetch failure.
+ * `ok`/`partial`/`empty` stay 200 → null (no remap). A body without a status
+ * falls back to the older rule: a set `error` → 500.
  */
-export function statusForSearchData(data: { error?: unknown; warning?: unknown }): number | null {
+export function statusForSearchData(data: { status?: unknown; error?: unknown }): number | null {
+  if (data && data.status !== undefined) return data.status === 'failed' ? 502 : null;
   if (data && typeof data.error === 'string' && data.error.length > 0) return 500;
   return null;
 }

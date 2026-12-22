@@ -57,10 +57,19 @@ describe('dispatchTool — fetch', () => {
 
   it('failure maps via errors.ts status table (fetch upstream → 502)', async () => {
     vi.mocked(handleFetch).mockResolvedValue({
-      ok: false, error: 'blocked', error_reason: 'blocked_by_challenge', stage: 'fetch',
+      ok: false, error: 'blocked_by_challenge', error_reason: 'the site returned a bot challenge', stage: 'fetch',
     } as never);
     const r = await dispatchTool('fetch', { url: 'https://x.com' }, fakeCtx());
     expect(r.status).toBe(502);
+    expect((r.body as { ok: boolean }).ok).toBe(false);
+  });
+
+  it('invalid input from the tool maps to 400, not 500', async () => {
+    vi.mocked(handleFetch).mockResolvedValue({
+      ok: false, error: 'invalid_url', error_reason: 'url is not a valid absolute URL', stage: 'fetch',
+    } as never);
+    const r = await dispatchTool('fetch', { url: 'not a url' }, fakeCtx());
+    expect(r.status).toBe(400);
     expect((r.body as { ok: boolean }).ok).toBe(false);
   });
 
@@ -91,6 +100,17 @@ describe('dispatchTool — search', () => {
     vi.mocked(handleSearch).mockResolvedValue({ ok: true, data: { error: 'all engines failed' } } as never);
     const r = await dispatchTool('search', { query: 'x' }, fakeCtx());
     expect(r.status).toBe(500);
+  });
+
+  it('a failed search drops the answer-synthesis hint, which would misdirect the caller', async () => {
+    vi.mocked(handleSearch).mockResolvedValue({
+      ok: true,
+      data: { results: [], status: 'failed', reason: 'all_engines_failed', error: 'no_content', hint: 'Broaden the query' },
+    } as never);
+    const r = await dispatchTool('search', { query: 'x' }, fakeCtx());
+    expect(r.status).toBe(502);
+    expect(r.body).toMatchObject({ error_reason: 'all_engines_failed', status: 'failed' });
+    expect((r.body as { hint?: string }).hint).toBeUndefined();
   });
 
   it('warning-only search result stays 200', async () => {

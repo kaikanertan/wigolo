@@ -1,5 +1,6 @@
 import type { RawSearchResult, SearchEngine, SearchEngineOptions } from '../types.js';
 import type { MergedSearchResult } from './dedup.js';
+import { latinOnly, markDispatch } from './bing-script.js';
 import { normalizeUrl } from '../cache/store.js';
 import { getConfig } from '../config.js';
 import { createLogger } from '../logger.js';
@@ -38,6 +39,9 @@ export function normalizeQueries(queries: string[]): string[] {
 }
 
 export interface FanOutOptions {
+  originalQuery?: string;
+  onResult?: (query: string, page: RawSearchResult) => void;
+  offQueryRenewed?: Set<string>;
   maxResults: number;
   timeRange?: string;
   language?: string;
@@ -52,6 +56,8 @@ export interface FanOutResult {
   results: RawSearchResult[];
   enginesUsed: string[];
   errors: string[];
+  /** Engines dispatched (after the per-query engine cap). */
+  attempted: number;
 }
 
 export async function fanOutSearch(
@@ -62,9 +68,10 @@ export async function fanOutSearch(
   const allResults: RawSearchResult[] = [];
   const enginesUsed = new Set<string>();
   const errors: string[] = [];
+  let attempted = 0;
 
   if (queries.length === 0 || engines.length === 0) {
-    return { results: [], enginesUsed: [], errors: [] };
+    return { results: [], enginesUsed: [], errors: [], attempted: 0 };
   }
 
   try {
@@ -75,6 +82,9 @@ export async function fanOutSearch(
     const overfetchFactor = hasFilterAttrition ? 3 : 2;
 
     const engineOptions: SearchEngineOptions = {
+      rawResults: true,
+      originalQuery: options.originalQuery,
+      offQueryRenewed: options.offQueryRenewed ?? new Set(),
       maxResults: options.maxResults * overfetchFactor,
       timeRange: options.timeRange,
       language: options.language,
@@ -91,6 +101,7 @@ export async function fanOutSearch(
     const effEngines = queries.length >= 3 && engines.length > 2
       ? engines.slice(0, 2)
       : engines;
+    attempted = effEngines.length;
 
     const tasks: Array<{ engine: SearchEngine; query: string }> = [];
     for (const engine of effEngines) {
@@ -105,7 +116,8 @@ export async function fanOutSearch(
         try {
           const results = await engine.search(query, engineOptions);
           for (const r of results) {
-            allResults.push(r);
+            options.onResult?.(query, r);
+            allResults.push(markDispatch(r, latinOnly(query)));
             enginesUsed.add(engine.name);
           }
         } catch (err) {
@@ -126,6 +138,7 @@ export async function fanOutSearch(
       results: allResults,
       enginesUsed: [...enginesUsed],
       errors,
+      attempted,
     };
   } catch (err) {
     log.error('fanOutSearch failed', { error: String(err) });
@@ -133,6 +146,7 @@ export async function fanOutSearch(
       results: allResults,
       enginesUsed: [...enginesUsed],
       errors: [...errors, `fanOutSearch: ${String(err)}`],
+      attempted,
     };
   }
 }
@@ -287,6 +301,10 @@ export function expandQueryHeuristic(query: string): string[] {
     if (!variants.includes(candidate)) variants.push(candidate);
   }
   return variants;
+}
+
+export function hasGeneratedSuffix(queries: string[]): boolean {
+  return queries.length > 1 && queries.slice(1).every((query, i) => query === queries[0] + ' ' + DEEP_SUFFIXES[i]);
 }
 
 export function expandIfSingle(query: string | string[]): string[] {

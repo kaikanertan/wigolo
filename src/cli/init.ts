@@ -2,6 +2,7 @@ import { parseInitFlags, FlagParseError } from './tui/flags.js';
 import type { LLMProvider } from '../integrations/cloud/llm/types.js';
 import { probeOllama, resolveProbeBaseUrl, maybeOllamaHint } from './ollama-probe.js';
 import { isPackagedBinary, BINARY_TUI_UNAVAILABLE_MESSAGE } from '../util/packaged.js';
+import { getConfig } from '../config.js';
 
 /**
  * Probe for a local Ollama server and, when one is reachable AND no LLM is
@@ -93,7 +94,7 @@ interface ComponentSummary {
  */
 interface DoctorSummaryCheck {
   name: string;
-  status: 'ok' | 'failed' | 'skipped';
+  status: 'ok' | 'warning' | 'failed' | 'skipped';
   detail?: string;
 }
 
@@ -109,9 +110,9 @@ function componentSummaryFromWarmup(
     return { browserEngine: 'skipped', embeddings: 'skipped', reranker: 'skipped' };
   }
   const summary: ComponentSummary = {
-    browserEngine: result.playwright === 'ok' ? 'ready' : 'failed',
+    browserEngine: result.playwright === 'ok' ? 'ready' : result.playwright === 'skipped' ? 'skipped' : 'failed',
     embeddings: result.embeddings === 'ok' ? 'ready' : 'failed',
-    reranker: result.reranker === 'ok' ? 'ready' : 'failed',
+    reranker: result.reranker === undefined ? 'skipped' : result.reranker === 'ok' ? 'ready' : 'failed',
   };
   if (summary.browserEngine === 'failed' && result.playwrightError) {
     summary.browserEngineError = result.playwrightError;
@@ -183,7 +184,9 @@ async function reportSetupAndDoctor(
     if (status === 'ready') {
       print(`  ✓ ${label[key]}: ready`);
     } else if (status === 'skipped') {
-      print(`  ○ ${label[key]}: skipped (lazy — downloads on first use)`);
+      const detail = key === 'reranker' && (getConfig().reranker === 'none' || getConfig().reranker === 'custom')
+        ? 'disabled' : 'lazy — downloads on first use';
+      print(`  ○ ${label[key]}: skipped (${detail})`);
     } else {
       const err = key === 'browserEngine' ? components.browserEngineError
         : key === 'embeddings' ? components.embeddingsError
@@ -199,7 +202,7 @@ async function reportSetupAndDoctor(
   print('  Diagnostics (doctor cold checks):');
   const summary: DoctorSummaryCheck[] = [];
   for (const c of checks) {
-    const glyph = c.status === 'ok' ? '✓' : c.status === 'skipped' ? '○' : '✗';
+    const glyph = c.status === 'ok' ? '✓' : c.status === 'warning' ? '!' : c.status === 'skipped' ? '○' : '✗';
     print(`  ${glyph} ${c.name}: ${c.status}${c.detail ? ` — ${c.detail}` : ''}`);
     summary.push({ name: c.name, status: c.status, detail: c.detail });
   }

@@ -1,6 +1,6 @@
 # SDKs & integrations
 
-Thin clients over the [REST API](./rest-api.md) for TypeScript and Python, plus ready-made tool wrappers for four agent frameworks. Thin is the design: no client-side retries, reranking, or interpretation — the server does the intelligence, the SDK gets requests there and typed responses back. All packages are published at version 0.2.0 and track the server's OpenAPI contract.
+Thin clients over the [REST API](./rest-api.md) for TypeScript and Python, plus ready-made tool wrappers for four agent frameworks. Thin is the design: no client-side retries, reranking, or interpretation — the server does the intelligence, the SDK gets requests there and typed responses back. All packages are versioned with the release and track the server's OpenAPI contract.
 
 | Package | Registry | What it is |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ try {
 }
 ```
 
-Per-call overrides: `client.research({ question }, { timeoutMs: 120_000, signal })`. Errors are typed: `WigoloApiError` (non-2xx, with `status`, `error_reason`, `retryAfter`) and `WigoloConnectionError`; a degraded 2xx never throws — inspect in-body `warning`/`error`.
+Per-call overrides: `client.research({ question }, { timeoutMs: 120_000, signal })`. Errors are typed: `WigoloApiError` (non-2xx, with `status`, `error_reason`, `retryAfter`) and `WigoloConnectionError`; a degraded 2xx never throws — inspect in-body `warning`/`error`. A failed search (`status: "failed"`) is HTTP 502, so `search()` throws `WigoloApiError` with `status` 502 and the reason code as `error_reason`; the full search body is on `error.body` (TypeScript) or `raw_body` (Python).
 
 ## Python — `wigolo`
 
