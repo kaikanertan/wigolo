@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { rerankResults } from '../../../src/search/rerank.js';
+import {
+  calibrateLegacyRerankLogit,
+  rerankResults,
+} from '../../../src/search/rerank.js';
 import type { MergedSearchResult } from '../../../src/search/dedup.js';
 import type { RerankProvider, RerankResult } from '../../../src/providers/rerank-provider.js';
 
@@ -44,7 +47,7 @@ describe('rerankResults with provider', () => {
     rerankMock.mockResolvedValue(scored([[2, 0.98], [0, 0.75], [1, 0.42]]));
     const out = await rerankResults('q', [makeResult('A', 0.9), makeResult('B', 0.5), makeResult('C', 0.3)]);
     expect(out.map((r) => r.title)).toEqual(['C', 'A', 'B']);
-    expect(out[0].relevance_score).toBe(0.98);
+    expect(out[0].relevance_score).toBeCloseTo(calibrateLegacyRerankLogit(0.98));
   });
 
   it('uses the provider in remote mode', async () => {
@@ -62,7 +65,7 @@ describe('rerankResults with provider', () => {
   });
 
   it('threshold filters after scoring', async () => {
-    vi.mocked(getConfig).mockReturnValue(cfg({ relevanceThreshold: 0.5 }));
+    vi.mocked(getConfig).mockReturnValue(cfg({ relevanceThreshold: 0.52 }));
     rerankMock.mockResolvedValue(scored([[0, 0.9], [1, 0.3]]));
     const out = await rerankResults('q', [makeResult('A', 0.9), makeResult('B', 0.5)]);
     expect(out).toHaveLength(1);
@@ -103,7 +106,7 @@ describe('rerankResults with provider', () => {
     expect(out[0].engines).toEqual(['searxng']);
     expect(out[0].url).toBe('https://x.com');
     expect(out[0].snippet).toBe('snip');
-    expect(out[0].relevance_score).toBe(0.88);
+    expect(out[0].relevance_score).toBeCloseTo(calibrateLegacyRerankLogit(0.88));
   });
 
   it('passes the query and {id,text} candidates to the provider, with domain context', async () => {
@@ -132,6 +135,39 @@ describe('rerankResults with provider', () => {
   });
 });
 
+describe('legacy cross-encoder calibration', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    rerankMock.mockReset();
+  });
+
+  it('maps raw logits to a monotonic [0, 1] score with authority-boost headroom', () => {
+    expect(calibrateLegacyRerankLogit(0)).toBeCloseTo(0.5);
+    expect(calibrateLegacyRerankLogit(-8)).toBeCloseTo(0.2689, 4);
+    expect(calibrateLegacyRerankLogit(8)).toBeCloseTo(0.7311, 4);
+    expect(calibrateLegacyRerankLogit(-8)).toBeLessThan(calibrateLegacyRerankLogit(0));
+    expect(calibrateLegacyRerankLogit(0)).toBeLessThan(calibrateLegacyRerankLogit(8));
+  });
+
+  it('lets an intended PostgreSQL authority boost beat a slightly higher-logit blog', async () => {
+    vi.mocked(getConfig).mockReturnValue(cfg({}));
+    rerankMock.mockResolvedValue(scored([[0, 7.6], [1, 6.7]]));
+    const out = await rerankResults('postgres logical replication setup', [
+      {
+        ...makeResult('Blog', 0.5),
+        url: 'https://example-blog.com/postgres-logical-replication',
+      },
+      {
+        ...makeResult('PostgreSQL documentation', 0.5),
+        url: 'https://www.postgresql.org/docs/current/logical-replication.html',
+      },
+    ]);
+
+    expect(out[0].url).toContain('postgresql.org');
+    expect(out[0].relevance_score).toBeLessThanOrEqual(1);
+  });
+});
+
 describe('rerankResults cross-slice ordering (with provider)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -148,7 +184,7 @@ describe('rerankResults cross-slice ordering (with provider)', () => {
     ];
     const out = await rerankResults('typescript generics', results);
     expect(out[0].title).toBe('Doc C');
-    expect(out[0].relevance_score).toBe(0.99);
+    expect(out[0].relevance_score).toBeCloseTo(calibrateLegacyRerankLogit(0.99));
     expect(out).toHaveLength(3);
   });
 });

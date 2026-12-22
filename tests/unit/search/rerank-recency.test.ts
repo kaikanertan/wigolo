@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { rerankResults } from '../../../src/search/rerank.js';
+import {
+  calibrateLegacyRerankLogit,
+  rerankResults,
+} from '../../../src/search/rerank.js';
 import type { MergedSearchResult } from '../../../src/search/dedup.js';
 import type { RerankProvider } from '../../../src/providers/rerank-provider.js';
 
@@ -76,7 +79,7 @@ describe('rerankResults recency boost (intent-gated)', () => {
     vi.mocked(getConfig).mockReturnValue(cfg({ reranker: 'onnx' }));
     rerankMock.mockResolvedValue([{ id: '0', score: 0.8 }]);
     const out = await rerankResults('latest pgEdge', [makeResult('Fresh', 0.1, 3)]);
-    expect(out[0].relevance_score).toBeCloseTo(0.8 * 1.5, 5);
+    expect(out[0].relevance_score).toBeCloseTo(calibrateLegacyRerankLogit(0.8) * 1.5, 5);
   });
   it('boost applies BEFORE threshold filter', async () => {
     vi.mocked(getConfig).mockReturnValue(cfg({ relevanceThreshold: 0.7 }));

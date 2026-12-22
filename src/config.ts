@@ -27,6 +27,11 @@ export interface Config {
    * covered. */
   maxResponseBytes: number;
   fetchAllowPrivate: boolean;
+  /** Default `max_content_chars` for the `fetch` tool when the caller does not
+   * pass one. `null` (unset) preserves the historical body budget. This is an
+   * opt-in response-size guard for callers that deliberately want a smaller
+   * body; it must not be enabled by default because fetch returns page content. */
+  fetchMaxContentChars: number | null;
   playwrightLoadTimeoutMs: number;
   playwrightNavTimeoutMs: number;
   /** Upper bound on the browser tier's challenge-completion poll. A detected
@@ -644,6 +649,12 @@ export function getConfig(): Config {
     maxRedirects: envInt('MAX_REDIRECTS', 5, settings, 'maxRedirects'),
     maxResponseBytes: envInt('WIGOLO_MAX_RESPONSE_BYTES', 20 * 1024 * 1024, settings, 'maxResponseBytes'),
     fetchAllowPrivate: envBool('WIGOLO_FETCH_ALLOW_PRIVATE', false, settings, 'fetchAllowPrivate'),
+    fetchMaxContentChars: (() => {
+      const raw = envStr('WIGOLO_FETCH_MAX_CONTENT_CHARS', null, settings, 'fetchMaxContentChars');
+      if (raw === null || raw === '') return null;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    })(),
     playwrightLoadTimeoutMs: envInt('PLAYWRIGHT_LOAD_TIMEOUT_MS', 15000, settings, 'playwrightLoadTimeoutMs'),
     playwrightNavTimeoutMs: envInt('PLAYWRIGHT_NAV_TIMEOUT_MS', 30000, settings, 'playwrightNavTimeoutMs'),
     challengeCompletionTimeoutMs: envInt('WIGOLO_CHALLENGE_COMPLETION_MS', 15000, settings, 'challengeCompletionTimeoutMs'),

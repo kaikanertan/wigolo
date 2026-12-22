@@ -913,23 +913,7 @@ describe('handleFetch --- evidence shape', () => {
     'in any browser, in Node.js, or wherever JavaScript runs at all.\n\n' +
     'TypeScript adds static typing to JavaScript so you can catch errors during build.';
 
-  it('default response includes evidence with citation_id and source_span', async () => {
-    extractMock.mockResolvedValue(makeExtraction({ markdown: longMarkdown }));
-    const router = mockRouter();
-    const input: FetchInput = { url: 'https://example.com' };
-
-    const __r_result = await handleFetch(input, router);;
-    const result = __r_result.ok ? __r_result.data : ({ ...__r_result } as any);
-
-    expect(result.evidence).toBeDefined();
-    expect(result.evidence!.length).toBeGreaterThan(0);
-    const ev = result.evidence![0];
-    expect(ev.excerpt.length).toBeGreaterThan(0);
-    expect(ev.citation_id).toMatch(/^[a-f0-9]{12}$/);
-    expect(ev.source_span.end).toBeGreaterThan(ev.source_span.start);
-  });
-
-  it('default response preserves full markdown body alongside evidence', async () => {
+  it('default response returns the full markdown body without redundant evidence', async () => {
     extractMock.mockResolvedValue(makeExtraction({ markdown: longMarkdown }));
     const router = mockRouter();
     const input: FetchInput = { url: 'https://example.com' };
@@ -938,10 +922,10 @@ describe('handleFetch --- evidence shape', () => {
     const result = __r_result.ok ? __r_result.data : ({ ...__r_result } as any);
 
     expect(result.markdown).toBe(longMarkdown);
-    expect(result.evidence).toBeDefined();
+    expect(result.evidence).toBeUndefined();
   });
 
-  it('include_full_markdown=false strips the full markdown body', async () => {
+  it('include_full_markdown=false replaces the body with citable evidence', async () => {
     extractMock.mockResolvedValue(makeExtraction({ markdown: longMarkdown }));
     const router = mockRouter();
     const input: FetchInput = { url: 'https://example.com', include_full_markdown: false };
@@ -950,9 +934,15 @@ describe('handleFetch --- evidence shape', () => {
     const result = __r_result.ok ? __r_result.data : ({ ...__r_result } as any);
 
     expect(result.markdown).toBe('');
+    expect(result.evidence).toBeDefined();
+    expect(result.evidence!.length).toBeGreaterThan(0);
+    const ev = result.evidence![0];
+    expect(ev.excerpt.length).toBeGreaterThan(0);
+    expect(ev.citation_id).toMatch(/^[a-f0-9]{12}$/);
+    expect(ev.source_span.end).toBeGreaterThan(ev.source_span.start);
   });
 
-  it('cached response emits evidence and preserves markdown by default', async () => {
+  it('cached default response returns markdown without redundant evidence', async () => {
     const cached = makeCached({ markdown: longMarkdown });
     vi.mocked(getCachedContent).mockReturnValue(cached);
     vi.mocked(isCacheUsable).mockReturnValue({ usable: true, stale: false });
@@ -965,7 +955,6 @@ describe('handleFetch --- evidence shape', () => {
 
     expect(result.cached).toBe(true);
     expect(result.markdown).toBe(longMarkdown);
-    expect(result.evidence).toBeDefined();
-    expect(result.evidence![0].citation_id).toMatch(/^[a-f0-9]{12}$/);
+    expect(result.evidence).toBeUndefined();
   });
 });

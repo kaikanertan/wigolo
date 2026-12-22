@@ -16,7 +16,7 @@ export const FETCH_TOOL_SCHEMA = {
     render_js: { type: 'string', enum: ['auto', 'always', 'never'], description: 'Run page scripts (default auto)' },
     use_auth: { type: 'boolean', description: 'Use the stored login session' },
     max_chars: { type: 'number', description: 'Hard cut at N characters' },
-    max_content_chars: { type: 'number', description: 'Cut at a paragraph boundary near N characters' },
+    max_content_chars: { type: 'number', description: 'Cut at a paragraph boundary near N characters. Falls back to the operator default (WIGOLO_FETCH_MAX_CONTENT_CHARS) when omitted.' },
     section: { type: 'string', description: 'Return only the part under this heading' },
     section_index: { type: 'number', description: 'Which heading match (default 0)' },
     screenshot: { type: 'boolean' },

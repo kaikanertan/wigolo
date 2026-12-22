@@ -89,13 +89,14 @@ Fetch one URL as clean markdown. Smart tiered routing: plain HTTP first, escalat
 | `render_js` | enum | `auto` (default), `always`, `never`. |
 | `section` / `section_index` | string / number | Return only the section under a heading. |
 | `max_content_chars` | number | Smart truncation at a paragraph boundary with a marker (preferred over `max_chars` hard slice). |
+| `include_full_markdown` | boolean | Default `true`: return the page body. Set `false` to return a compact, citable `evidence[]` excerpt instead of the body. |
 | `use_auth` | boolean | Use your stored browser session (see [configuration](./configuration.md#fetch-and-browser-engine)). |
 | `actions` | array | Sequential browser actions before extraction: `click`, `type`, `wait`, `wait_for`, `scroll`, `screenshot`. Forces browser rendering. |
 | `screenshot` | boolean | Capture a screenshot. |
 | `headers` | object | Extra request headers. |
 | `mode` | enum | `cache` (HTTP-only, stale ok), `default`, `stealth` (full browser render). |
 
-Response: `markdown`, `title`, page metadata, cache status, and content-change info against the cached copy. A challenge that doesn't clear is labeled `blocked_by_challenge` — an honest failure, never junk content (see [troubleshooting](./troubleshooting.md#blocked_by_challenge)).
+Response: `markdown`, `title`, page metadata, cache status, and content-change info against the cached copy. The default full-body response skips the redundant evidence-ranking pass; set `include_full_markdown:false` when you want a compact `evidence[]` excerpt with a citation ID and source span instead. A challenge that doesn't clear is labeled `blocked_by_challenge` — an honest failure, never junk content (see [troubleshooting](./troubleshooting.md#blocked_by_challenge)).
 
 ```json
 { "url": "https://nextjs.org/docs/app/building-your-application/caching",

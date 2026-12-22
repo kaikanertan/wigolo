@@ -8,6 +8,19 @@ import { createLogger } from '../logger.js';
 
 const log = createLogger('search');
 
+// Legacy search/research/agent ranking combines the cross-encoder score with
+// authority and engine-consensus boosts that are defined on a [0, 1] scale.
+// Keep the provider's raw logit contract for the core fold (which has its own
+// tiering), but calibrate it at this legacy aggregation boundary before those
+// boosts and WIGOLO_RELEVANCE_THRESHOLD are applied. A temperature of 8 keeps
+// the ms-marco model's common ±10 logit range away from 0 and 1, preserving
+// room for the existing +0.20 authority and +0.12 consensus adjustments.
+export const LEGACY_RERANK_LOGIT_TEMPERATURE = 8;
+
+export function calibrateLegacyRerankLogit(logit: number): number {
+  return 1 / (1 + Math.exp(-logit / LEGACY_RERANK_LOGIT_TEMPERATURE));
+}
+
 export async function rerankResults(
   query: string,
   results: MergedSearchResult[],
@@ -28,7 +41,7 @@ export async function rerankResults(
       const ranked = await provider.rerank(query, candidates);
       const reordered = ranked.map((s) => ({
         ...results[Number(s.id)],
-        relevance_score: s.score,
+        relevance_score: calibrateLegacyRerankLogit(s.score),
       }));
       const consensusBoosted = applyConsensusBoost(reordered);
       const authorityBoosted = applyAuthorityBoost(query, consensusBoosted);

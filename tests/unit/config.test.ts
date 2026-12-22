@@ -356,6 +356,30 @@ describe('config', () => {
       expect(getConfig().relevanceThreshold).toBe(0);
     });
 
+    it('reads WIGOLO_FETCH_MAX_CONTENT_CHARS config', () => {
+      process.env.WIGOLO_FETCH_MAX_CONTENT_CHARS = '8000';
+      resetConfig();
+      expect(getConfig().fetchMaxContentChars).toBe(8000);
+    });
+
+    it('defaults WIGOLO_FETCH_MAX_CONTENT_CHARS to null (unbounded)', () => {
+      delete process.env.WIGOLO_FETCH_MAX_CONTENT_CHARS;
+      resetConfig();
+      expect(getConfig().fetchMaxContentChars).toBeNull();
+    });
+
+    it('treats an invalid WIGOLO_FETCH_MAX_CONTENT_CHARS as unbounded', () => {
+      process.env.WIGOLO_FETCH_MAX_CONTENT_CHARS = 'not-a-number';
+      resetConfig();
+      expect(getConfig().fetchMaxContentChars).toBeNull();
+    });
+
+    it('treats a non-positive WIGOLO_FETCH_MAX_CONTENT_CHARS as unbounded', () => {
+      process.env.WIGOLO_FETCH_MAX_CONTENT_CHARS = '0';
+      resetConfig();
+      expect(getConfig().fetchMaxContentChars).toBeNull();
+    });
+
     it('reads WIGOLO_RERANKER value custom', () => {
       process.env.WIGOLO_RERANKER = 'custom';
       resetConfig();

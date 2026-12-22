@@ -70,6 +70,18 @@ function validateFetchUrl(raw: unknown): { ok: true } | { ok: false; reason: str
   return { ok: true };
 }
 
+/**
+ * Resolve the effective `max_content_chars` for a call: the caller's explicit
+ * value always wins; otherwise fall back to the operator-configured
+ * `WIGOLO_FETCH_MAX_CONTENT_CHARS` default (`null` = unbounded, the historical
+ * behaviour). This is a response-size policy, not a substitute for evidence
+ * performance: full-body fetches skip the redundant evidence pass below.
+ */
+function resolveMaxContentChars(input: FetchInput): number | undefined {
+  if (input.max_content_chars !== undefined) return input.max_content_chars;
+  return getConfig().fetchMaxContentChars ?? undefined;
+}
+
 function capAuxFields(out: FetchOutput, maxContentChars?: number): void {
   if (maxContentChars === undefined) return;
   const cap = maxContentChars <= 4000 ? AUX_FIELD_CAP_WHEN_TIGHT : AUX_FIELD_CAP_WHEN_CHARS_BOUNDED;
@@ -84,6 +96,23 @@ async function attachEvidence(
 ): Promise<void> {
   if (!markdown) return;
   const includeFull = input.include_full_markdown ?? true;
+
+  // A single-URL fetch normally returns its body. Running the cross-encoder
+  // over every paragraph merely to return one title-matched excerpt is both
+  // redundant and expensive: a 67KB documentation page produces ~280 passages
+  // and added ~13s without changing the returned body. Evidence is useful only
+  // when it replaces the body (`include_full_markdown:false`), so preserve that
+  // compact/citable mode and skip the redundant pass for full-body fetches.
+  if (includeFull) {
+    if (output.markdown) {
+      output.markdown = applyOutputBudget(output.markdown, {
+        maxTokensOut: input.max_tokens_out ?? DEFAULT_FETCH_BODY_TOKENS,
+        maxChars: input.max_chars,
+      });
+    }
+    return;
+  }
+
   const maxTokensOut = input.max_tokens_out ?? DEFAULT_MAX_TOKENS_OUT;
   const evidence = await buildEvidenceFromMarkdown(
     output.title || output.url,
@@ -93,17 +122,14 @@ async function attachEvidence(
     { maxTokensOut, maxItems: 1 },
   );
   if (evidence.length > 0) output.evidence = evidence;
-  if (!includeFull) {
-    output.markdown = '';
-  } else if (output.markdown) {
-    output.markdown = applyOutputBudget(output.markdown, {
-      maxTokensOut: input.max_tokens_out ?? DEFAULT_FETCH_BODY_TOKENS,
-      maxChars: input.max_chars,
-    });
-  }
+  output.markdown = '';
 }
 
-function formatCachedResponse(cached: CachedContent, input: FetchInput): FetchOutput {
+function formatCachedResponse(
+  cached: CachedContent,
+  input: FetchInput,
+  maxContentChars: number | undefined,
+): FetchOutput {
   let markdown = cached.markdown;
   let sectionMatched: boolean | undefined;
   let links = JSON.parse(cached.links || '[]') as string[];
@@ -127,8 +153,8 @@ function formatCachedResponse(cached: CachedContent, input: FetchInput): FetchOu
     markdown = markdown.slice(0, input.max_chars);
   }
 
-  if (input.max_content_chars !== undefined) {
-    markdown = truncateSmartly(markdown, input.max_content_chars);
+  if (maxContentChars !== undefined) {
+    markdown = truncateSmartly(markdown, maxContentChars);
   }
 
   // section_matched=false must NOT serve the full body —
@@ -166,7 +192,7 @@ function formatCachedResponse(cached: CachedContent, input: FetchInput): FetchOu
   };
   const blocked = detectBlockedPage(cached.httpStatus ?? 200, cached.rawHtml);
   if (blocked) out.blocked = blocked;
-  capAuxFields(out, input.max_content_chars);
+  capAuxFields(out, maxContentChars);
   return out;
 }
 
@@ -175,6 +201,7 @@ export async function handleFetch(
   router: SmartRouter,
 ): Promise<StageResult<FetchOutput>> {
   const mode = resolveMode(input.mode);
+  const maxContentChars = resolveMaxContentChars(input);
   const _fetchStart = Date.now();
   const stampTime = (out: FetchOutput): FetchOutput => {
     out.response_time_ms = Date.now() - _fetchStart;
@@ -233,7 +260,7 @@ export async function handleFetch(
         const shellStale = shellCached && mode !== 'cache';
         if (usable && !shellStale) {
           log.info('Serving from cache', { url: input.url, stale, shellCached });
-          const out = formatCachedResponse(cached, input);
+          const out = formatCachedResponse(cached, input, maxContentChars);
           if (stale) out.stale = true;
           const fullMarkdown = out.markdown;
           await attachEvidence(out, input, fullMarkdown);
@@ -381,8 +408,8 @@ export async function handleFetch(
     if (input.max_chars !== undefined && finalMarkdown.length > input.max_chars) {
       finalMarkdown = finalMarkdown.slice(0, input.max_chars);
     }
-    if (input.max_content_chars !== undefined) {
-      finalMarkdown = truncateSmartly(finalMarkdown, input.max_content_chars);
+    if (maxContentChars !== undefined) {
+      finalMarkdown = truncateSmartly(finalMarkdown, maxContentChars);
     }
 
     const out: FetchOutput = {
@@ -447,7 +474,7 @@ export async function handleFetch(
     };
     if (blocked) out.blocked = blocked;
 
-    capAuxFields(out, input.max_content_chars);
+    capAuxFields(out, maxContentChars);
     await attachEvidence(out, input, finalMarkdown);
     return { ok: true, data: stampTime(out) };
   } catch (err) {
